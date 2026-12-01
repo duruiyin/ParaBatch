@@ -1,0 +1,14 @@
+{
+  "inputs": {
+    "sift100k_base.fbin": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+    "sift100k_query.fbin": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65",
+    "sift100k_gt100.bin": "ba2aeb5124ac48f3220f62879ddc2ce642a7149b31e6f685d1be410b07d37597"
+  },
+  "index": {
+    "sift100k_disk.index": "8131d6c130cbeca060caa0e6a6ef0ec0d4ce22285005366ff5cbd9d8a0ffff59",
+    "sift100k_pq_compressed.bin": "b7cb6cc6d38732b42f6388f29099b9a30bdd29b2fb4ba7d3806d70ac38752f99",
+    "sift100k_pq_pivots.bin": "7b6185f16d80372509de6662bead1a4be9d890a5e1244d80199a77055a6a8d5d",
+    "sift100k_sample_data.bin": "f9d114eee35ba71b88aa710f5b27904ceedb06726c164200fce672053e82e044",
+    "sift100k_sample_ids.bin": "78c43fc89198de05cd63b0eeeb207961348852083b7db8e41ad8b4f2a6ba4a8e"
+  }
+}

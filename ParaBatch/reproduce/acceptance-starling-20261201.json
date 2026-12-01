@@ -1,0 +1,109 @@
+{
+  "acceptance": {
+    "status": "PASS",
+    "algorithm": "Starling",
+    "mapping_stable": true,
+    "dedicated_vm_stopped": true,
+    "results": {
+      "baseline": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 440,
+        "slots": 3293,
+        "slot_tries": 3293,
+        "nand_pages": 3293,
+        "candidate_scope": null
+      },
+      "channel": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 443,
+        "slots": 3329,
+        "slot_tries": 23332,
+        "nand_pages": 3329,
+        "candidate_scope": null
+      },
+      "die": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 441,
+        "slots": 3304,
+        "slot_tries": 3777,
+        "nand_pages": 3304,
+        "candidate_scope": null
+      },
+      "grouped": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 443,
+        "slots": 3316,
+        "slot_tries": 7448,
+        "nand_pages": 3316,
+        "candidate_scope": 20
+      }
+    }
+  },
+  "build_inputs": {
+    "algorithm": "Starling",
+    "upstream_commit": "17dc3e8a011533a62374445f53963e951b72883a",
+    "upstream_archive_sha256": "c0d25c429515bd5c294f40d39804e1148188264ec65012294aea50900b06d715",
+    "patches": {
+      "multilevel.patch": "e71f12b062195d99a793537e38cd94c45462db620fa2a87da175ab0b0e2c5527",
+      "channel.patch": "f7d56ab85ffad516b4d6260fd34871df1268ef62144856456994085d4cd324b2",
+      "die.patch": "7c014d1f95a7fd4e5a6c049c2f093d04a7ba721f66f6f880df37a5d02647481e",
+      "graph-partition.patch": "f278fd432318e71fe0666461ac4425c9789524fe149afc6ad6633c83051065c7"
+    },
+    "femu_sha256": "16dab9a904220374b75de85db3eeb56b03b8027d35eca920fb1733071a894f27",
+    "inputs": {
+      "sift100k_base.fbin": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+      "sift100k_query.fbin": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65",
+      "sift100k_gt100.bin": "ba2aeb5124ac48f3220f62879ddc2ce642a7149b31e6f685d1be410b07d37597"
+    },
+    "index": {
+      "_disk.index": "3070f2e8ff7e166918ec12dfec16b79de52fd20fc6f865b414774e8a80d10692",
+      "_mem.index.data": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+      "_partition.bin": "c66a72e58d6099b0461f1596572112f40abbc0954c34f2069a6d682d5da37790",
+      "_partition.bin.ivf1": "dee14e679555b89bafa92087707a16952afac2654b260d65e153f9b766456002",
+      "_partition.bin.ivf2": "b5d99a21f1e02531fdf48c023ef913ed9be79d5b5d414569f0d9fc76f0fbca00",
+      "_partition.bin.ivf3": "d9b51375045076303d60d1cbf7a09853c95cfb8a00c34090ae74d4cd8f88ecce",
+      "_partition.bin.ivf4": "c66a72e58d6099b0461f1596572112f40abbc0954c34f2069a6d682d5da37790",
+      "_pq_compressed.bin": "26d932f71616f6944f72d3bd44ee050b088d6b802f66d736fccd297061f8f7c0",
+      "_pq_pivots.bin": "a98bf2cc5a89bdb6ccaa0bb83d1d7db1a535d9fa533894a417e129ec9b1da4ce",
+      "_sample_data.bin": "3fb627344905e71ce55b402e17124b5f61a9ae8790dfaf8a01b9ecc6b4536710",
+      "_sample_ids.bin": "2633af2d9870bd7fdb76af45968840045a055e6d4a7801b4c4f969f6492decd9"
+    }
+  },
+  "builds": {
+    "channel": {
+      "binary_sha256": "bfcdd7ecf3465298579825a0145fd2264d63a6f7d9cb0851ebf0dfe31c600f63",
+      "source_input_sha256": {
+        "paraann-clean-Starling.tgz": "c0d25c429515bd5c294f40d39804e1148188264ec65012294aea50900b06d715",
+        "channel.patch": "f7d56ab85ffad516b4d6260fd34871df1268ef62144856456994085d4cd324b2",
+        "graph-partition.patch": "f278fd432318e71fe0666461ac4425c9789524fe149afc6ad6633c83051065c7"
+      }
+    },
+    "die": {
+      "binary_sha256": "5f6d9c2f272f6395a4fac4433bc917f022055b091372fc4571472d35cbfe8638",
+      "source_input_sha256": {
+        "paraann-clean-Starling.tgz": "c0d25c429515bd5c294f40d39804e1148188264ec65012294aea50900b06d715",
+        "die.patch": "7c014d1f95a7fd4e5a6c049c2f093d04a7ba721f66f6f880df37a5d02647481e",
+        "graph-partition.patch": "f278fd432318e71fe0666461ac4425c9789524fe149afc6ad6633c83051065c7"
+      }
+    },
+    "grouped": {
+      "binary_sha256": "5c310276f8fb49cbdf6afd04209dc0b9a9e7e9e5b68dc091f60272e2e31d496a",
+      "source_input_sha256": {
+        "paraann-clean-Starling.tgz": "c0d25c429515bd5c294f40d39804e1148188264ec65012294aea50900b06d715",
+        "multilevel.patch": "e71f12b062195d99a793537e38cd94c45462db620fa2a87da175ab0b0e2c5527",
+        "graph-partition.patch": "f278fd432318e71fe0666461ac4425c9789524fe149afc6ad6633c83051065c7"
+      }
+    }
+  },
+  "guest_toolchain": "cmake version 3.16.3\n\nCMake suite maintained and supported by Kitware (kitware.com/cmake).\nc++ (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0\nCopyright (C) 2019 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\nPython 3.8.10\nnvme version 1.13.48.g33c6\nLinux 5.4.0-216-generic\n",
+  "mapping_sha256": "aba801ea2e0e19cead57894cff3621bef7df5ec6f9f21687f336a658b6f94cd1",
+  "shutdown": {
+    "status": "STOPPED",
+    "backing_unchanged": true,
+    "dedicated_instance_only": true
+  }
+}

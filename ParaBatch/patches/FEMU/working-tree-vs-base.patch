@@ -1,0 +1,2521 @@
+diff --git a/hw/femu/bbssd/bb.c b/hw/femu/bbssd/bb.c
+index 84536013b..94718796c 100644
+--- a/hw/femu/bbssd/bb.c
++++ b/hw/femu/bbssd/bb.c
+@@ -1,6 +1,78 @@
+ #include "../nvme.h"
+ #include "./ftl.h"
+ 
++#define FTL_STATS_FILE "planeann_ftl_stats.log"
++
++static const char *mp_check_name[MP_CHECK_MAX] = {
++    [MP_CHECK_OK] = "eligible",
++    [MP_CHECK_UNMAPPED] = "unmapped",
++    [MP_CHECK_INVALID_PPA] = "invalid_ppa",
++    [MP_CHECK_INVALID_PAGE] = "invalid_page",
++    [MP_CHECK_DIFFERENT_DIE] = "different_die",
++    [MP_CHECK_DUPLICATE_PLANE] = "duplicate_plane",
++    [MP_CHECK_DIFFERENT_BLOCK] = "different_block",
++    [MP_CHECK_DIFFERENT_PAGE] = "different_page",
++};
++
++static const char *placement_mode_name(const struct ssdparams *spp)
++{
++    switch (spp->placement_mode) {
++    case 0:
++        return "plane-first";
++    case 1:
++        return "4k-channel-stripe";
++    case 2:
++        return "logical-page-channel-first";
++    case PLACEMENT_MODE_SUPERPAGE_CHANNEL_FIRST:
++        return "superpage-channel-first";
++    default:
++        return "unknown";
++    }
++}
++
++static void bb_reset_ftl_stats(struct ssd *ssd)
++{
++    ssd->stat_user_read = 0;
++    ssd->stat_user_write = 0;
++    ssd->stat_gc_read = 0;
++    ssd->stat_gc_write = 0;
++    ssd->stat_erase = 0;
++    ssd->stat_user_read_rounds = 0;
++    ssd->stat_mp_read_groups = 0;
++    ssd->stat_mp_read_pages = 0;
++    ssd->stat_mp_fallback_groups = 0;
++    ssd->stat_mp_fallback_pages = 0;
++    memset(ssd->stat_mp_fallback_reason, 0,
++           sizeof(ssd->stat_mp_fallback_reason));
++    /* Placement counters describe the resident layout and survive reset. */
++    ssd->stat_mp_trace_rows = 0;
++    ssd->stat_service_trace_rows = 0;
++    ssd->next_request_id = 0;
++
++    if (ssd->read_log) {
++        fclose(ssd->read_log);
++    }
++    ssd->read_log = ssd->sp.enable_multiplane_trace ?
++                    fopen(MP_TRACE_FILE, "w") : NULL;
++    if (ssd->read_log) {
++        fprintf(ssd->read_log,
++                "# row group_lpn page_idx result ch lun pl blk pg\n");
++    }
++    if (ssd->service_log) {
++        fclose(ssd->service_log);
++    }
++    ssd->service_log = ssd->sp.enable_multiplane_trace ?
++                       fopen(SERVICE_TRACE_FILE, "w") : NULL;
++    if (ssd->service_log) {
++        fprintf(ssd->service_log,
++                "request_id,slba,nlb,logical_page_id,group_lpn,"
++                "target_channel,actual_channel,arrival_ns,service_start_ns,"
++                "service_end_ns,channel_wait_ns,die_wait_ns,"
++                "physical_pages_read,nand_commands,array_read_rounds,"
++                "mp_success,mp_group_size,fallback_reason\n");
++    }
++}
++
+ static void bb_init_ctrl_str(FemuCtrl *n)
+ {
+     static int fsid_vbb = 0;
+@@ -54,6 +126,7 @@ static void bb_flip(FemuCtrl *n, NvmeCmd *cmd)
+     case FEMU_RESET_ACCT:
+         n->nr_tt_ios = 0;
+         n->nr_tt_late_ios = 0;
++        bb_reset_ftl_stats(ssd);
+         femu_log("%s,Reset tt_late_ios/tt_ios,%lu/%lu\n", n->devname,
+                 n->nr_tt_late_ios, n->nr_tt_ios);
+         break;
+@@ -65,6 +138,66 @@ static void bb_flip(FemuCtrl *n, NvmeCmd *cmd)
+         n->print_log = false;
+         femu_log("%s,Log print [Disabled]!\n", n->devname);
+         break;
++    case FEMU_PRINT_STATS:
++        {
++            FILE *fp = fopen(FTL_STATS_FILE, "w");
++            if (fp) {
++                int i;
++                fprintf(fp, "=== FTL IO Stats ===\n");
++                fprintf(fp, "Planes per LUN        : %d\n", ssd->sp.pls_per_lun);
++                fprintf(fp, "Pages per Group       : %d\n", ssd->sp.superpage_npages);
++                fprintf(fp, "Superpage Mode        : %s\n",
++                        ssd->sp.superpage_mode == SUPERPAGE_MODE_MQSIM ?
++                        "MQSim" : "PlaneANN");
++                fprintf(fp, "MP Read Enabled       : %d\n",
++                        ssd->sp.enable_multiplane_read ? 1 : 0);
++                fprintf(fp, "MP Align Enabled      : %d\n",
++                        ssd->sp.enable_multiplane_align ? 1 : 0);
++                fprintf(fp, "Effective MP Alignment: %d\n",
++                        ssd->sp.superpage_mode == SUPERPAGE_MODE_PLANEANN &&
++                        (ssd->sp.logical_page_channel_first ?
++                         ssd->sp.enable_intrapage_alignment :
++                         ssd->sp.enable_multiplane_align));
++                fprintf(fp, "MP Write Enabled      : %d\n",
++                        ssd->sp.enable_multiplane_write ? 1 : 0);
++                fprintf(fp, "MP Trace Enabled      : %d\n",
++                        ssd->sp.enable_multiplane_trace ? 1 : 0);
++                fprintf(fp, "Placement Mode        : %s\n",
++                        placement_mode_name(&ssd->sp));
++                fprintf(fp, "Intrapage Alignment   : %d\n",
++                        ssd->sp.enable_intrapage_alignment ? 1 : 0);
++                fprintf(fp, "Natural Plane First   : %d\n",
++                        ssd->sp.natural_plane_first ? 1 : 0);
++                fprintf(fp, "Logical Page Groups   : %"PRIu64"\n",
++                        ssd->stat_logical_page_groups);
++                fprintf(fp, "User Read Pages       : %"PRIu64"\n", ssd->stat_user_read);
++                fprintf(fp, "User Read Rounds      : %"PRIu64"\n", ssd->stat_user_read_rounds);
++                fprintf(fp, "User Write Pages      : %"PRIu64"\n", ssd->stat_user_write);
++                fprintf(fp, "GC Read Pages         : %"PRIu64"\n", ssd->stat_gc_read);
++                fprintf(fp, "GC Write Pages        : %"PRIu64"\n", ssd->stat_gc_write);
++                fprintf(fp, "Erase Blocks          : %"PRIu64"\n", ssd->stat_erase);
++                fprintf(fp, "MP Read Groups        : %"PRIu64"\n", ssd->stat_mp_read_groups);
++                fprintf(fp, "MP Read Pages         : %"PRIu64"\n", ssd->stat_mp_read_pages);
++                fprintf(fp, "MP Fallback Groups    : %"PRIu64"\n", ssd->stat_mp_fallback_groups);
++                fprintf(fp, "MP Fallback Pages     : %"PRIu64"\n", ssd->stat_mp_fallback_pages);
++                fprintf(fp, "MP Write Groups       : %"PRIu64"\n", ssd->stat_mp_write_groups);
++                fprintf(fp, "MP Write Pages        : %"PRIu64"\n", ssd->stat_mp_write_pages);
++                fprintf(fp, "Placement Padding     : %"PRIu64"\n", ssd->stat_padding_pages);
++                for (i = 1; i < MP_CHECK_MAX; i++) {
++                    fprintf(fp, "Fallback %-15s: %"PRIu64"\n",
++                            mp_check_name[i],
++                            ssd->stat_mp_fallback_reason[i]);
++                }
++                fprintf(fp, "====================\n");
++                fclose(fp);
++                femu_log("%s,FTL stats written to %s\n", n->devname,
++                         FTL_STATS_FILE);
++            } else {
++                femu_log("%s,Failed to open %s\n", n->devname,
++                         FTL_STATS_FILE);
++            }
++        }
++        break;
+     default:
+         printf("FEMU:%s,Not implemented flip cmd (%lu)\n", n->devname, cdw10);
+     }
+@@ -91,6 +224,22 @@ static uint16_t bb_io_cmd(FemuCtrl *n, NvmeNamespace *ns, NvmeCmd *cmd,
+ static uint16_t bb_admin_cmd(FemuCtrl *n, NvmeCmd *cmd)
+ {
+     switch (cmd->opcode) {
++    case NVME_ADM_CMD_FEMU_TOPOLOGY:
++        switch (le32_to_cpu(cmd->cdw10)) {
++        case FEMU_TOPOLOGY_QUERY_INFO:
++            femu_log("%s,topology query info cdw10=%u prp1=%"PRIu64"\n",
++                     n->devname, le32_to_cpu(cmd->cdw10),
++                     le64_to_cpu(cmd->dptr.prp1));
++            return femu_topology_query_info(n, cmd);
++        case FEMU_TOPOLOGY_QUERY_MAP:
++            return femu_topology_query_map(n, cmd);
++        case FEMU_TOPOLOGY_QUERY_DELTAS:
++            return femu_topology_query_deltas(n, cmd);
++        case FEMU_TOPOLOGY_QUERY_RESOURCE_STATE:
++            return femu_topology_query_resource_state(n, cmd);
++        default:
++            return NVME_INVALID_FIELD | NVME_DNR;
++        }
+     case NVME_ADM_CMD_FEMU_FLIP:
+         bb_flip(n, cmd);
+         return NVME_SUCCESS;
+@@ -113,4 +262,3 @@ int nvme_register_bbssd(FemuCtrl *n)
+ 
+     return 0;
+ }
+-
+diff --git a/hw/femu/bbssd/ftl.c b/hw/femu/bbssd/ftl.c
+index 53373c6dd..8a3fee19d 100644
+--- a/hw/femu/bbssd/ftl.c
++++ b/hw/femu/bbssd/ftl.c
+@@ -2,6 +2,153 @@
+ 
+ //#define FEMU_DEBUG_FTL
+ 
++/* Bounded traces use relative paths so an artifact does not depend on a user. */
++#define PPA_LOG_FILE "planeann_ppa.log"
++#define PPA_LOG_MAX  2000000
++#define RELOC_LOG_FILE "planeann_relocation.log"
++#define RELOC_LOG_MAX 4096
++#define ERASE_LOG_FILE "planeann_gc_erase.log"
++#define ERASE_LOG_MAX 4096
++#define UPDATE_LOG_FILE "planeann_host_update.log"
++#define UPDATE_LOG_MAX 4096
++static int ppa_log_count = 0;
++static FILE *ppa_log_fp = NULL;
++static int reloc_log_count = 0;
++static FILE *reloc_log_fp = NULL;
++static int erase_log_count = 0;
++static FILE *erase_log_fp = NULL;
++static int update_log_count = 0;
++static FILE *update_log_fp = NULL;
++static uint64_t gc_trace_seq = 0;
++
++static void ppa_log_write(const char *tag, uint64_t lpn, struct ppa *ppa)
++{
++    if (ppa_log_count >= PPA_LOG_MAX)
++        return;
++
++    if (!ppa_log_fp) {
++        ppa_log_fp = fopen(PPA_LOG_FILE, "w");
++        if (ppa_log_fp) {
++            fprintf(ppa_log_fp, "# seq tag lpn ch lun pl blk pg ppa\n");
++        }
++    }
++
++    if (ppa_log_fp) {
++        fprintf(ppa_log_fp, "%d %s %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0x%"PRIx64"\n",
++                ppa_log_count, tag, lpn,
++                (uint64_t)ppa->g.ch, (uint64_t)ppa->g.lun, (uint64_t)ppa->g.pl,
++                (uint64_t)ppa->g.blk, (uint64_t)ppa->g.pg, ppa->ppa);
++        ppa_log_count++;
++        fflush(ppa_log_fp);
++
++        if (ppa_log_count >= PPA_LOG_MAX) {
++            fprintf(stderr, "PPA log: collected %d entries, closing %s\n",
++                    PPA_LOG_MAX, PPA_LOG_FILE);
++            fclose(ppa_log_fp);
++            ppa_log_fp = NULL;
++        }
++    }
++}
++
++/* Record GC mapping transitions separately from initial-placement writes. */
++static void relocation_log_write(uint64_t lpn, struct ppa *old_ppa,
++                                 struct ppa *new_ppa, uint64_t map_ppa,
++                                 uint64_t rmap_lpn)
++{
++    if (reloc_log_count >= RELOC_LOG_MAX)
++        return;
++
++    if (!reloc_log_fp) {
++        reloc_log_fp = fopen(RELOC_LOG_FILE, "w");
++        if (reloc_log_fp) {
++            fprintf(reloc_log_fp,
++                    "# event_seq event lpn old_ch old_lun old_pl old_blk old_pg old_ppa "
++                    "new_ch new_lun new_pl new_blk new_pg new_ppa map_ppa rmap_lpn\n");
++        }
++    }
++
++    if (reloc_log_fp) {
++        fprintf(reloc_log_fp,
++                "%"PRIu64" GC_MOVE %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0x%"PRIx64" "
++                "%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0x%"PRIx64" 0x%"PRIx64" %"PRIu64"\n",
++                gc_trace_seq++, lpn,
++                (uint64_t)old_ppa->g.ch, (uint64_t)old_ppa->g.lun,
++                (uint64_t)old_ppa->g.pl, (uint64_t)old_ppa->g.blk,
++                (uint64_t)old_ppa->g.pg, old_ppa->ppa,
++                (uint64_t)new_ppa->g.ch, (uint64_t)new_ppa->g.lun,
++                (uint64_t)new_ppa->g.pl, (uint64_t)new_ppa->g.blk,
++                (uint64_t)new_ppa->g.pg, new_ppa->ppa,
++                map_ppa, rmap_lpn);
++        reloc_log_count++;
++        fflush(reloc_log_fp);
++
++        if (reloc_log_count >= RELOC_LOG_MAX) {
++            fclose(reloc_log_fp);
++            reloc_log_fp = NULL;
++        }
++    }
++}
++
++static void gc_erase_log_write(struct ppa *ppa)
++{
++    if (erase_log_count >= ERASE_LOG_MAX)
++        return;
++
++    if (!erase_log_fp) {
++        erase_log_fp = fopen(ERASE_LOG_FILE, "w");
++        if (erase_log_fp)
++            fprintf(erase_log_fp, "# event_seq event ch lun pl blk\n");
++    }
++
++    if (erase_log_fp) {
++        fprintf(erase_log_fp, "%"PRIu64" GC_ERASE %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64"\n",
++                gc_trace_seq++, (uint64_t)ppa->g.ch, (uint64_t)ppa->g.lun,
++                (uint64_t)ppa->g.pl, (uint64_t)ppa->g.blk);
++        erase_log_count++;
++        fflush(erase_log_fp);
++        if (erase_log_count >= ERASE_LOG_MAX) {
++            fclose(erase_log_fp);
++            erase_log_fp = NULL;
++        }
++    }
++}
++
++static void host_update_log_write(uint64_t lpn, struct ppa *old_ppa,
++                                  struct ppa *new_ppa)
++{
++    if (update_log_count >= UPDATE_LOG_MAX)
++        return;
++
++    if (!update_log_fp) {
++        update_log_fp = fopen(UPDATE_LOG_FILE, "w");
++        if (update_log_fp) {
++            fprintf(update_log_fp,
++                    "# event_seq event lpn old_ch old_lun old_pl old_blk old_pg old_ppa "
++                    "new_ch new_lun new_pl new_blk new_pg new_ppa map_ppa rmap_lpn\n");
++        }
++    }
++
++    if (update_log_fp) {
++        fprintf(update_log_fp,
++                "%"PRIu64" HOST_OVERWRITE %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0x%"PRIx64" "
++                "%"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" %"PRIu64" 0x%"PRIx64" 0x%"PRIx64" %"PRIu64"\n",
++                gc_trace_seq++, lpn,
++                (uint64_t)old_ppa->g.ch, (uint64_t)old_ppa->g.lun,
++                (uint64_t)old_ppa->g.pl, (uint64_t)old_ppa->g.blk,
++                (uint64_t)old_ppa->g.pg, old_ppa->ppa,
++                (uint64_t)new_ppa->g.ch, (uint64_t)new_ppa->g.lun,
++                (uint64_t)new_ppa->g.pl, (uint64_t)new_ppa->g.blk,
++                (uint64_t)new_ppa->g.pg, new_ppa->ppa,
++                new_ppa->ppa, lpn);
++        update_log_count++;
++        fflush(update_log_fp);
++        if (update_log_count >= UPDATE_LOG_MAX) {
++            fclose(update_log_fp);
++            update_log_fp = NULL;
++        }
++    }
++}
++
+ static void *ftl_thread(void *arg);
+ 
+ static inline bool should_gc(struct ssd *ssd)
+@@ -22,7 +169,231 @@ static inline struct ppa get_maptbl_ent(struct ssd *ssd, uint64_t lpn)
+ static inline void set_maptbl_ent(struct ssd *ssd, uint64_t lpn, struct ppa *ppa)
+ {
+     ftl_assert(lpn < ssd->sp.tt_pgs);
++    qemu_mutex_lock(&ssd->topology_lock);
+     ssd->maptbl[lpn] = *ppa;
++    ssd->mapping_epoch++;
++    if (ssd->topology_deltas) {
++        uint64_t slot = ssd->mapping_epoch % FEMU_TOPOLOGY_DELTA_CAPACITY;
++        ssd->topology_deltas[slot].epoch = ssd->mapping_epoch;
++        ssd->topology_deltas[slot].lpn = lpn;
++        ssd->topology_deltas[slot].ppa = ppa->ppa;
++    }
++    qemu_mutex_unlock(&ssd->topology_lock);
++}
++
++static void fill_topology_map_record(struct ssd *ssd, uint64_t lpn,
++                                     struct ppa ppa,
++                                     struct femu_topology_map_record *record)
++{
++    memset(record, 0, sizeof(*record));
++    record->lpn = lpn;
++    record->ppa = ppa.ppa;
++    if (ppa.ppa != UNMAPPED_PPA && ppa.g.ch < ssd->sp.nchs &&
++        ppa.g.lun < ssd->sp.luns_per_ch &&
++        ppa.g.pl < ssd->sp.pls_per_lun &&
++        ppa.g.blk < ssd->sp.blks_per_pl &&
++        ppa.g.pg < ssd->sp.pgs_per_blk) {
++        record->channel = ppa.g.ch;
++        record->die = ppa.g.lun;
++        record->plane = ppa.g.pl;
++        record->block = ppa.g.blk;
++        record->page = ppa.g.pg;
++        record->valid = 1;
++    }
++}
++
++uint16_t femu_topology_query_info(FemuCtrl *n, NvmeCmd *cmd)
++{
++    struct ssd *ssd = n->ssd;
++    struct femu_topology_info info = {0};
++
++    info.magic = FEMU_TOPOLOGY_ABI_MAGIC;
++    info.version = FEMU_TOPOLOGY_ABI_VERSION;
++    info.header_bytes = sizeof(info);
++    info.sector_bytes = ssd->sp.secsz;
++    info.sectors_per_page = ssd->sp.secs_per_pg;
++    info.channels = ssd->sp.nchs;
++    info.dies_per_channel = ssd->sp.luns_per_ch;
++    info.planes_per_die = ssd->sp.pls_per_lun;
++    info.placement_mode = ssd->sp.placement_mode;
++    info.total_lpn = ssd->sp.tt_pgs;
++    qemu_mutex_lock(&ssd->topology_lock);
++    info.mapping_epoch = ssd->mapping_epoch;
++    qemu_mutex_unlock(&ssd->topology_lock);
++    info.page_read_latency_ns = ssd->sp.pg_rd_lat;
++    info.channel_transfer_latency_ns = ssd->sp.ch_xfer_lat;
++    femu_log("%s,topology info magic=%08x epoch=%"PRIu64
++             " geometry=%ux%ux%u\n", n->devname, info.magic,
++             info.mapping_epoch, info.channels, info.dies_per_channel,
++             info.planes_per_die);
++    return dma_read_prp(n, (uint8_t *)&info, sizeof(info),
++                        le64_to_cpu(cmd->dptr.prp1),
++                        le64_to_cpu(cmd->dptr.prp2));
++}
++
++uint16_t femu_topology_query_map(FemuCtrl *n, NvmeCmd *cmd)
++{
++    struct ssd *ssd = n->ssd;
++    uint64_t start_lpn = ((uint64_t)le32_to_cpu(cmd->cdw13) << 32) |
++                         le32_to_cpu(cmd->cdw12);
++    uint32_t requested = le32_to_cpu(cmd->cdw14);
++    uint32_t count;
++    size_t bytes;
++    struct femu_topology_map_header *header;
++    struct femu_topology_map_record *records;
++    uint8_t *buffer;
++    uint32_t i;
++
++    if (requested == 0 || requested > 65536 ||
++        start_lpn >= (uint64_t)ssd->sp.tt_pgs) {
++        return NVME_INVALID_FIELD | NVME_DNR;
++    }
++    count = MIN(requested, (uint32_t)((uint64_t)ssd->sp.tt_pgs - start_lpn));
++    bytes = sizeof(*header) + (size_t)count * sizeof(*records);
++    buffer = g_malloc0(bytes);
++    header = (struct femu_topology_map_header *)buffer;
++    records = (struct femu_topology_map_record *)(header + 1);
++
++    header->magic = FEMU_TOPOLOGY_ABI_MAGIC;
++    header->version = FEMU_TOPOLOGY_ABI_VERSION;
++    header->header_bytes = sizeof(*header);
++    header->record_count = count;
++    qemu_mutex_lock(&ssd->topology_lock);
++    header->mapping_epoch = ssd->mapping_epoch;
++    header->oldest_delta_epoch = ssd->mapping_epoch >= FEMU_TOPOLOGY_DELTA_CAPACITY ?
++        ssd->mapping_epoch - FEMU_TOPOLOGY_DELTA_CAPACITY + 1 : 1;
++    for (i = 0; i < count; i++) {
++        fill_topology_map_record(ssd, start_lpn + i,
++                                 ssd->maptbl[start_lpn + i], &records[i]);
++    }
++    qemu_mutex_unlock(&ssd->topology_lock);
++
++    i = dma_read_prp(n, buffer, bytes, le64_to_cpu(cmd->dptr.prp1),
++                     le64_to_cpu(cmd->dptr.prp2));
++    g_free(buffer);
++    return i;
++}
++
++uint16_t femu_topology_query_deltas(FemuCtrl *n, NvmeCmd *cmd)
++{
++    struct ssd *ssd = n->ssd;
++    uint64_t since = ((uint64_t)le32_to_cpu(cmd->cdw13) << 32) |
++                     le32_to_cpu(cmd->cdw12);
++    uint32_t maximum = le32_to_cpu(cmd->cdw14);
++    size_t bytes;
++    uint8_t *buffer;
++    struct femu_topology_map_header *header;
++    struct femu_topology_delta_record *records;
++    uint64_t current, oldest, first, epoch;
++    uint32_t count = 0;
++    uint16_t status;
++
++    if (maximum == 0 || maximum > FEMU_TOPOLOGY_DELTA_CAPACITY) {
++        return NVME_INVALID_FIELD | NVME_DNR;
++    }
++    bytes = sizeof(*header) + (size_t)maximum * sizeof(*records);
++    buffer = g_malloc0(bytes);
++    header = (struct femu_topology_map_header *)buffer;
++    records = (struct femu_topology_delta_record *)(header + 1);
++    header->magic = FEMU_TOPOLOGY_ABI_MAGIC;
++    header->version = FEMU_TOPOLOGY_ABI_VERSION;
++    header->header_bytes = sizeof(*header);
++
++    qemu_mutex_lock(&ssd->topology_lock);
++    current = ssd->mapping_epoch;
++    oldest = current >= FEMU_TOPOLOGY_DELTA_CAPACITY ?
++        current - FEMU_TOPOLOGY_DELTA_CAPACITY + 1 : 1;
++    /* Report the last epoch represented by this response. The consumer may
++     * need multiple batches before it catches up to current. */
++    header->mapping_epoch = since;
++    header->oldest_delta_epoch = oldest;
++    first = since + 1;
++    if (first < oldest && first <= current) {
++        header->flags |= FEMU_TOPOLOGY_FLAG_DELTA_OVERFLOW;
++        first = oldest;
++    }
++    for (epoch = first; epoch <= current && count < maximum; epoch++) {
++        struct femu_topology_delta_slot *slot =
++            &ssd->topology_deltas[epoch % FEMU_TOPOLOGY_DELTA_CAPACITY];
++        if (slot->epoch != epoch) {
++            header->flags |= FEMU_TOPOLOGY_FLAG_DELTA_OVERFLOW;
++            continue;
++        }
++        records[count].epoch = epoch;
++        fill_topology_map_record(ssd, slot->lpn, (struct ppa){ .ppa = slot->ppa },
++                                 &records[count].mapping);
++        count++;
++        header->mapping_epoch = epoch;
++    }
++    if (count == 0 && since >= current) {
++        header->mapping_epoch = current;
++    }
++    header->record_count = count;
++    qemu_mutex_unlock(&ssd->topology_lock);
++
++    bytes = sizeof(*header) + (size_t)count * sizeof(*records);
++    status = dma_read_prp(n, buffer, bytes, le64_to_cpu(cmd->dptr.prp1),
++                          le64_to_cpu(cmd->dptr.prp2));
++    g_free(buffer);
++    return status;
++}
++
++uint16_t femu_topology_query_resource_state(FemuCtrl *n, NvmeCmd *cmd)
++{
++    struct ssd *ssd = n->ssd;
++    uint32_t nch = ssd->sp.nchs;
++    uint32_t ndie = ssd->sp.nchs * ssd->sp.luns_per_ch;
++    size_t bytes = sizeof(struct femu_topology_state_header) +
++        (size_t)nch * sizeof(struct femu_topology_channel_state) +
++        (size_t)ndie * sizeof(struct femu_topology_die_state);
++    uint8_t *buffer = g_malloc0(bytes);
++    struct femu_topology_state_header *header =
++        (struct femu_topology_state_header *)buffer;
++    struct femu_topology_channel_state *channels =
++        (struct femu_topology_channel_state *)(header + 1);
++    struct femu_topology_die_state *dies =
++        (struct femu_topology_die_state *)(channels + nch);
++    uint64_t now;
++    unsigned sequence;
++    uint32_t ch, lun, index = 0;
++    uint16_t status;
++
++    header->magic = FEMU_TOPOLOGY_ABI_MAGIC;
++    header->version = FEMU_TOPOLOGY_ABI_VERSION;
++    header->header_bytes = sizeof(*header);
++    header->channel_count = nch;
++    header->die_count = ndie;
++    qemu_mutex_lock(&ssd->topology_lock);
++    header->mapping_epoch = ssd->mapping_epoch;
++    qemu_mutex_unlock(&ssd->topology_lock);
++    do {
++        sequence = seqlock_read_begin(&ssd->topology_state_seq);
++        now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
++        header->sample_time_ns = now;
++        index = 0;
++        for (ch = 0; ch < nch; ch++) {
++            struct ssd_channel *channel = &ssd->ch[ch];
++            channels[ch].channel = ch;
++            channels[ch].wait_ns = channel->next_ch_avail_time > now ?
++                channel->next_ch_avail_time - now : 0;
++            channels[ch].gc_wait_ns = channel->gc_endtime > now ?
++                channel->gc_endtime - now : 0;
++            for (lun = 0; lun < (uint32_t)ssd->sp.luns_per_ch; lun++) {
++                struct nand_lun *die = &channel->lun[lun];
++                dies[index].channel = ch;
++                dies[index].die = lun;
++                dies[index].wait_ns = die->next_lun_avail_time > now ?
++                    die->next_lun_avail_time - now : 0;
++                dies[index].gc_wait_ns = die->gc_endtime > now ?
++                    die->gc_endtime - now : 0;
++                index++;
++            }
++        }
++    } while (seqlock_read_retry(&ssd->topology_state_seq, sequence));
++    status = dma_read_prp(n, buffer, bytes, le64_to_cpu(cmd->dptr.prp1),
++                          le64_to_cpu(cmd->dptr.prp2));
++    g_free(buffer);
++    return status;
+ }
+ 
+ static uint64_t ppa2pgidx(struct ssd *ssd, struct ppa *ppa)
+@@ -87,7 +458,7 @@ static void ssd_init_lines(struct ssd *ssd)
+     struct line_mgmt *lm = &ssd->lm;
+     struct line *line;
+ 
+-    lm->tt_lines = spp->blks_per_pl;
++    lm->tt_lines = spp->tt_lines;
+     ftl_assert(lm->tt_lines == spp->tt_lines);
+     lm->lines = g_malloc0(sizeof(struct line) * lm->tt_lines);
+ 
+@@ -133,6 +504,20 @@ static void ssd_init_write_pointer(struct ssd *ssd)
+     wpp->pl = 0;
+ }
+ 
++static void ssd_init_channel_write_pointers(struct ssd *ssd)
++{
++    struct ssdparams *spp = &ssd->sp;
++    int ch;
++
++    ssd->channel_wp = g_malloc0(sizeof(*ssd->channel_wp) * spp->nchs);
++    for (ch = 0; ch < spp->nchs; ch++) {
++        ssd->channel_wp[ch].lun = 0;
++        ssd->channel_wp[ch].pg = 0;
++        ssd->channel_wp[ch].pl = 0;
++        ssd->channel_wp[ch].line_done = false;
++    }
++}
++
+ static inline void check_addr(int a, int max)
+ {
+     ftl_assert(a >= 0 && a < max);
+@@ -160,52 +545,118 @@ static void ssd_advance_write_pointer(struct ssd *ssd)
+     struct write_pointer *wpp = &ssd->wp;
+     struct line_mgmt *lm = &ssd->lm;
+ 
+-    check_addr(wpp->ch, spp->nchs);
+-    wpp->ch++;
+-    if (wpp->ch == spp->nchs) {
+-        wpp->ch = 0;
++    /*
++     * Mode 3 always advances plane -> channel -> LUN -> NAND page. Legacy
++     * mode 1 uses this order only when alignment is enabled. Boundary padding
++     * is controlled separately by enable_multiplane_align; without padding,
++     * a request group may span dies if it starts partway through a plane set.
++     */
++    if (spp->placement_mode == PLACEMENT_MODE_SUPERPAGE_CHANNEL_FIRST ||
++        (spp->stripe_placement && spp->enable_multiplane_align)) {
++        check_addr(wpp->pl, spp->pls_per_lun);
++        wpp->pl++;
++        if (wpp->pl == spp->pls_per_lun) {
++            wpp->pl = 0;
++            check_addr(wpp->ch, spp->nchs);
++            wpp->ch++;
++            if (wpp->ch == spp->nchs) {
++                wpp->ch = 0;
++                check_addr(wpp->lun, spp->luns_per_ch);
++                wpp->lun++;
++                if (wpp->lun == spp->luns_per_ch) {
++                    wpp->lun = 0;
++                    check_addr(wpp->pg, spp->pgs_per_blk);
++                    wpp->pg++;
++                    if (wpp->pg == spp->pgs_per_blk) {
++                        wpp->pg = 0;
++                        goto advance_line;
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    /* Channel -> die (lun) -> plane rotation for unaligned placement. */
++    if (spp->stripe_placement) {
++        check_addr(wpp->ch, spp->nchs);
++        wpp->ch++;
++        if (wpp->ch == spp->nchs) {
++            wpp->ch = 0;
++            check_addr(wpp->lun, spp->luns_per_ch);
++            wpp->lun++;
++            if (wpp->lun == spp->luns_per_ch) {
++                wpp->lun = 0;
++                check_addr(wpp->pl, spp->pls_per_lun);
++                wpp->pl++;
++                if (wpp->pl == spp->pls_per_lun) {
++                    wpp->pl = 0;
++                    check_addr(wpp->pg, spp->pgs_per_blk);
++                    wpp->pg++;
++                    if (wpp->pg == spp->pgs_per_blk) {
++                        wpp->pg = 0;
++                        goto advance_line;
++                    }
++                }
++            }
++        }
++        return;
++    }
++
++    /*
++     * Plane-first allocation is the placement contract.  Consecutive pages
++     * first occupy distinct planes at the same (ch, lun, blk, pg), then move
++     * to another die.  This order is independent of superpage_npages, so a
++     * P=1 baseline and a P>1 run use the same physical layout.
++     */
++    check_addr(wpp->pl, spp->pls_per_lun);
++    wpp->pl++;
++    if (wpp->pl == spp->pls_per_lun) {
++        wpp->pl = 0;
+         check_addr(wpp->lun, spp->luns_per_ch);
+         wpp->lun++;
+-        /* in this case, we should go to next lun */
+         if (wpp->lun == spp->luns_per_ch) {
+             wpp->lun = 0;
+-            /* go to next page in the block */
+-            check_addr(wpp->pg, spp->pgs_per_blk);
+-            wpp->pg++;
+-            if (wpp->pg == spp->pgs_per_blk) {
+-                wpp->pg = 0;
+-                /* move current line to {victim,full} line list */
+-                if (wpp->curline->vpc == spp->pgs_per_line) {
+-                    /* all pgs are still valid, move to full line list */
+-                    ftl_assert(wpp->curline->ipc == 0);
+-                    QTAILQ_INSERT_TAIL(&lm->full_line_list, wpp->curline, entry);
+-                    lm->full_line_cnt++;
+-                } else {
+-                    ftl_assert(wpp->curline->vpc >= 0 && wpp->curline->vpc < spp->pgs_per_line);
+-                    /* there must be some invalid pages in this line */
+-                    ftl_assert(wpp->curline->ipc > 0);
+-                    pqueue_insert(lm->victim_line_pq, wpp->curline);
+-                    lm->victim_line_cnt++;
+-                }
+-                /* current line is used up, pick another empty line */
+-                check_addr(wpp->blk, spp->blks_per_pl);
+-                wpp->curline = NULL;
+-                wpp->curline = get_next_free_line(ssd);
+-                if (!wpp->curline) {
+-                    /* TODO */
+-                    abort();
++            check_addr(wpp->ch, spp->nchs);
++            wpp->ch++;
++            if (wpp->ch == spp->nchs) {
++                wpp->ch = 0;
++                check_addr(wpp->pg, spp->pgs_per_blk);
++                wpp->pg++;
++                if (wpp->pg == spp->pgs_per_blk) {
++                    wpp->pg = 0;
++                    goto advance_line;
+                 }
+-                wpp->blk = wpp->curline->id;
+-                check_addr(wpp->blk, spp->blks_per_pl);
+-                /* make sure we are starting from page 0 in the super block */
+-                ftl_assert(wpp->pg == 0);
+-                ftl_assert(wpp->lun == 0);
+-                ftl_assert(wpp->ch == 0);
+-                /* TODO: assume # of pl_per_lun is 1, fix later */
+-                ftl_assert(wpp->pl == 0);
+             }
+         }
+     }
++    return;
++
++advance_line:
++    /* move current line to {victim,full} line list */
++    if (wpp->curline->vpc == spp->pgs_per_line) {
++        ftl_assert(wpp->curline->ipc == 0);
++        QTAILQ_INSERT_TAIL(&lm->full_line_list, wpp->curline, entry);
++        lm->full_line_cnt++;
++    } else {
++        ftl_assert(wpp->curline->vpc >= 0 && wpp->curline->vpc < spp->pgs_per_line);
++        ftl_assert(wpp->curline->ipc > 0);
++        pqueue_insert(lm->victim_line_pq, wpp->curline);
++        lm->victim_line_cnt++;
++    }
++    /* current line is used up, pick another empty line */
++    check_addr(wpp->blk, spp->blks_per_pl);
++    wpp->curline = NULL;
++    wpp->curline = get_next_free_line(ssd);
++    if (!wpp->curline) {
++        abort();
++    }
++    wpp->blk = wpp->curline->id;
++    check_addr(wpp->blk, spp->blks_per_pl);
++    ftl_assert(wpp->pg == 0);
++    ftl_assert(wpp->lun == 0);
++    ftl_assert(wpp->ch == 0);
++    ftl_assert(wpp->pl == 0);
+ }
+ 
+ static struct ppa get_new_page(struct ssd *ssd)
+@@ -218,7 +669,6 @@ static struct ppa get_new_page(struct ssd *ssd)
+     ppa.g.pg = wpp->pg;
+     ppa.g.blk = wpp->blk;
+     ppa.g.pl = wpp->pl;
+-    ftl_assert(ppa.g.pl == 0);
+ 
+     return ppa;
+ }
+@@ -240,10 +690,28 @@ static void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
+     spp->secs_per_pg = n->bb_params.secs_per_pg; // 8
+     spp->pgs_per_blk = n->bb_params.pgs_per_blk; //256
+     spp->blks_per_pl = n->bb_params.blks_per_pl; /* 256 16GB */
+-    spp->pls_per_lun = n->bb_params.pls_per_lun; // 1
++    spp->pls_per_lun = n->bb_params.pls_per_lun;
+     spp->luns_per_ch = n->bb_params.luns_per_ch; // 8
+     spp->nchs = n->bb_params.nchs; // 8
+ 
++    spp->superpage_npages = n->bb_params.superpage_npages;
++    spp->enable_multiplane_read =
++        n->bb_params.enable_multiplane_read ? true : false;
++    spp->enable_multiplane_align =
++        n->bb_params.enable_multiplane_align ? true : false;
++    spp->superpage_mode = n->bb_params.superpage_mode;
++    spp->enable_multiplane_write =
++        n->bb_params.enable_multiplane_write ? true : false;
++    spp->enable_multiplane_trace =
++        n->bb_params.enable_multiplane_trace ? true : false;
++    spp->placement_mode = n->bb_params.placement_mode;
++    spp->stripe_placement = spp->placement_mode == 1;
++    spp->logical_page_channel_first = spp->placement_mode == 2;
++    spp->enable_intrapage_alignment =
++        n->bb_params.enable_intrapage_alignment ? true : false;
++    spp->natural_plane_first =
++        n->bb_params.natural_plane_first ? true : false;
++
+     spp->pg_rd_lat = n->bb_params.pg_rd_lat;
+     spp->pg_wr_lat = n->bb_params.pg_wr_lat;
+     spp->blk_er_lat = n->bb_params.blk_er_lat;
+@@ -270,11 +738,11 @@ static void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
+ 
+     spp->tt_luns = spp->luns_per_ch * spp->nchs;
+ 
+-    /* line is special, put it at the end */
+-    spp->blks_per_line = spp->tt_luns; /* TODO: to fix under multiplanes */
++    /* A line contains the same block number in every plane of every die. */
++    spp->blks_per_line = spp->tt_luns * spp->pls_per_lun;
+     spp->pgs_per_line = spp->blks_per_line * spp->pgs_per_blk;
+     spp->secs_per_line = spp->pgs_per_line * spp->secs_per_pg;
+-    spp->tt_lines = spp->blks_per_lun; /* TODO: to fix under multiplanes */
++    spp->tt_lines = spp->blks_per_pl;
+ 
+     spp->gc_thres_pcent = n->bb_params.gc_thres_pcent/100.0;
+     spp->gc_thres_lines = (int)((1 - spp->gc_thres_pcent) * spp->tt_lines);
+@@ -282,6 +750,95 @@ static void ssd_init_params(struct ssdparams *spp, FemuCtrl *n)
+     spp->gc_thres_lines_high = (int)((1 - spp->gc_thres_pcent_high) * spp->tt_lines);
+     spp->enable_gc_delay = true;
+ 
++    /* A multi-plane group must fit in the planes of one LUN (die). */
++    if (spp->pls_per_lun < 1 || spp->superpage_npages < 1 ||
++        spp->superpage_npages > spp->pls_per_lun) {
++        ftl_err("invalid multi-plane geometry: superpage_npages=%d, "
++                "pls_per_lun=%d (require 1 <= superpage_npages <= "
++                "pls_per_lun)\n",
++                spp->superpage_npages, spp->pls_per_lun);
++        abort();
++    }
++    if (n->bb_params.enable_multiplane_read != 0 &&
++        n->bb_params.enable_multiplane_read != 1) {
++        ftl_err("enable_multiplane_read must be 0 or 1, got %d\n",
++                n->bb_params.enable_multiplane_read);
++        abort();
++    }
++    if (n->bb_params.enable_multiplane_align != 0 &&
++        n->bb_params.enable_multiplane_align != 1) {
++        ftl_err("enable_multiplane_align must be 0 or 1, got %d\n",
++                n->bb_params.enable_multiplane_align);
++        abort();
++    }
++    if (spp->superpage_mode != SUPERPAGE_MODE_PLANEANN &&
++        spp->superpage_mode != SUPERPAGE_MODE_MQSIM) {
++        ftl_err("superpage_mode must be 0 (PlaneANN) or 1 (MQSim), got %d\n",
++                spp->superpage_mode);
++        abort();
++    }
++    if (n->bb_params.enable_multiplane_write != 0 &&
++        n->bb_params.enable_multiplane_write != 1) {
++        ftl_err("enable_multiplane_write must be 0 or 1, got %d\n",
++                n->bb_params.enable_multiplane_write);
++        abort();
++    }
++    if (n->bb_params.enable_multiplane_trace != 0 &&
++        n->bb_params.enable_multiplane_trace != 1) {
++        ftl_err("enable_multiplane_trace must be 0 or 1, got %d\n",
++                n->bb_params.enable_multiplane_trace);
++        abort();
++    }
++    if (n->bb_params.placement_mode < 0 ||
++        n->bb_params.placement_mode > PLACEMENT_MODE_SUPERPAGE_CHANNEL_FIRST) {
++        ftl_err("placement_mode must be 0, 1, 2, or 3, got %d\n",
++                n->bb_params.placement_mode);
++        abort();
++    }
++    if (spp->placement_mode == PLACEMENT_MODE_SUPERPAGE_CHANNEL_FIRST) {
++        if (spp->superpage_npages != spp->pls_per_lun) {
++            ftl_err("placement_mode=3 requires superpage_npages (%d) to equal "
++                    "pls_per_lun (%d)\n",
++                    spp->superpage_npages, spp->pls_per_lun);
++            abort();
++        }
++        if (spp->superpage_mode != SUPERPAGE_MODE_PLANEANN) {
++            ftl_err("placement_mode=3 requires superpage_mode=0 (PlaneANN)\n");
++            abort();
++        }
++    }
++    if (n->bb_params.enable_intrapage_alignment != 0 &&
++        n->bb_params.enable_intrapage_alignment != 1) {
++        ftl_err("enable_intrapage_alignment must be 0 or 1, got %d\n",
++                n->bb_params.enable_intrapage_alignment);
++        abort();
++    }
++    if (n->bb_params.natural_plane_first != 0 &&
++        n->bb_params.natural_plane_first != 1) {
++        ftl_err("natural_plane_first must be 0 or 1, got %d\n",
++                n->bb_params.natural_plane_first);
++        abort();
++    }
++    if (spp->enable_intrapage_alignment &&
++        !spp->logical_page_channel_first) {
++        ftl_err("enable_intrapage_alignment requires placement_mode=2\n");
++        abort();
++    }
++    if (spp->natural_plane_first && !spp->logical_page_channel_first) {
++        ftl_err("natural_plane_first requires placement_mode=2\n");
++        abort();
++    }
++    if (spp->natural_plane_first && spp->enable_intrapage_alignment) {
++        ftl_err("natural_plane_first and enable_intrapage_alignment are mutually exclusive\n");
++        abort();
++    }
++    if (spp->logical_page_channel_first &&
++        spp->superpage_npages != spp->pls_per_lun) {
++        ftl_err("placement_mode=2 requires superpage_npages (%d) to equal "
++                "pls_per_lun (%d)\n",
++                spp->superpage_npages, spp->pls_per_lun);
++        abort();
++    }
+ 
+     check_params(spp);
+ }
+@@ -327,6 +884,7 @@ static void ssd_init_nand_lun(struct nand_lun *lun, struct ssdparams *spp)
+     }
+     lun->next_lun_avail_time = 0;
+     lun->busy = false;
++    lun->gc_endtime = 0;
+ }
+ 
+ static void ssd_init_ch(struct ssd_channel *ch, struct ssdparams *spp)
+@@ -338,6 +896,7 @@ static void ssd_init_ch(struct ssd_channel *ch, struct ssdparams *spp)
+     }
+     ch->next_ch_avail_time = 0;
+     ch->busy = 0;
++    ch->gc_endtime = 0;
+ }
+ 
+ static void ssd_init_maptbl(struct ssd *ssd)
+@@ -375,6 +934,12 @@ void ssd_init(FemuCtrl *n)
+         ssd_init_ch(&ssd->ch[i], spp);
+     }
+ 
++    qemu_mutex_init(&ssd->topology_lock);
++    seqlock_init(&ssd->topology_state_seq);
++    ssd->mapping_epoch = 0;
++    ssd->topology_deltas = g_malloc0(sizeof(*ssd->topology_deltas) *
++                                     FEMU_TOPOLOGY_DELTA_CAPACITY);
++
+     /* initialize maptbl */
+     ssd_init_maptbl(ssd);
+ 
+@@ -386,6 +951,45 @@ void ssd_init(FemuCtrl *n)
+ 
+     /* initialize write pointer, this is how we allocate new pages for writes */
+     ssd_init_write_pointer(ssd);
++    ssd_init_channel_write_pointers(ssd);
++
++    /* Physical operation and mechanism counters. */
++    ssd->stat_user_read = 0;
++    ssd->stat_user_write = 0;
++    ssd->stat_gc_read = 0;
++    ssd->stat_gc_write = 0;
++    ssd->stat_erase = 0;
++    ssd->stat_user_read_rounds = 0;
++    ssd->stat_mp_read_groups = 0;
++    ssd->stat_mp_read_pages = 0;
++    ssd->stat_mp_fallback_groups = 0;
++    ssd->stat_mp_fallback_pages = 0;
++    memset(ssd->stat_mp_fallback_reason, 0,
++           sizeof(ssd->stat_mp_fallback_reason));
++    ssd->stat_mp_write_groups = 0;
++    ssd->stat_mp_write_pages = 0;
++    ssd->stat_padding_pages = 0;
++    ssd->stat_mp_trace_rows = 0;
++    ssd->stat_logical_page_groups = 0;
++    ssd->stat_service_trace_rows = 0;
++    ssd->next_request_id = 0;
++
++    ssd->read_log = spp->enable_multiplane_trace ?
++                    fopen(MP_TRACE_FILE, "w") : NULL;
++    if (ssd->read_log) {
++        fprintf(ssd->read_log,
++                "# row group_lpn page_idx result ch lun pl blk pg\n");
++    }
++    ssd->service_log = spp->enable_multiplane_trace ?
++                       fopen(SERVICE_TRACE_FILE, "w") : NULL;
++    if (ssd->service_log) {
++        fprintf(ssd->service_log,
++                "request_id,slba,nlb,logical_page_id,group_lpn,"
++                "target_channel,actual_channel,arrival_ns,service_start_ns,"
++                "service_end_ns,channel_wait_ns,die_wait_ns,"
++                "physical_pages_read,nand_commands,array_read_rounds,"
++                "mp_success,mp_group_size,fallback_reason\n");
++    }
+ 
+     qemu_thread_create(&ssd->ftl_thread, "FEMU-FTL-Thread", ftl_thread, n,
+                        QEMU_THREAD_JOINABLE);
+@@ -460,19 +1064,21 @@ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+     uint64_t cmd_stime = (ncmd->stime == 0) ? \
+         qemu_clock_get_ns(QEMU_CLOCK_REALTIME) : ncmd->stime;
+     uint64_t nand_stime;
++    uint64_t chnl_stime;
+     struct ssdparams *spp = &ssd->sp;
++    struct ssd_channel *ch = get_ch(ssd, ppa);
+     struct nand_lun *lun = get_lun(ssd, ppa);
+     uint64_t lat = 0;
+ 
++    seqlock_write_begin(&ssd->topology_state_seq);
+     switch (c) {
+     case NAND_READ:
+         /* read: perform NAND cmd first */
+         nand_stime = (lun->next_lun_avail_time < cmd_stime) ? cmd_stime : \
+                      lun->next_lun_avail_time;
+         lun->next_lun_avail_time = nand_stime + spp->pg_rd_lat;
++        //lun->next_lun_avail_time = nand_stime + spp->pg_rd_lat;
+         lat = lun->next_lun_avail_time - cmd_stime;
+-#if 0
+-        lun->next_lun_avail_time = nand_stime + spp->pg_rd_lat;
+ 
+         /* read: then data transfer through channel */
+         chnl_stime = (ch->next_ch_avail_time < lun->next_lun_avail_time) ? \
+@@ -480,32 +1086,27 @@ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+         ch->next_ch_avail_time = chnl_stime + spp->ch_xfer_lat;
+ 
+         lat = ch->next_ch_avail_time - cmd_stime;
+-#endif
+-        break;
+-
+-    case NAND_WRITE:
+-        /* write: transfer data through channel first */
+-        nand_stime = (lun->next_lun_avail_time < cmd_stime) ? cmd_stime : \
+-                     lun->next_lun_avail_time;
+         if (ncmd->type == USER_IO) {
+-            lun->next_lun_avail_time = nand_stime + spp->pg_wr_lat;
++            ssd->stat_user_read++;
++            ssd->stat_user_read_rounds++;
+         } else {
+-            lun->next_lun_avail_time = nand_stime + spp->pg_wr_lat;
++            ssd->stat_gc_read++;
+         }
+-        lat = lun->next_lun_avail_time - cmd_stime;
++        break;
+ 
+-#if 0
++    case NAND_WRITE:
++        /* Program conservatively: transfer one page, then program one page. */
+         chnl_stime = (ch->next_ch_avail_time < cmd_stime) ? cmd_stime : \
+                      ch->next_ch_avail_time;
+         ch->next_ch_avail_time = chnl_stime + spp->ch_xfer_lat;
+ 
+-        /* write: then do NAND program */
+         nand_stime = (lun->next_lun_avail_time < ch->next_ch_avail_time) ? \
+             ch->next_ch_avail_time : lun->next_lun_avail_time;
+         lun->next_lun_avail_time = nand_stime + spp->pg_wr_lat;
+ 
+         lat = lun->next_lun_avail_time - cmd_stime;
+-#endif
++        if (ncmd->type == USER_IO) ssd->stat_user_write++;
++        else ssd->stat_gc_write++;
+         break;
+ 
+     case NAND_ERASE:
+@@ -515,16 +1116,30 @@ static uint64_t ssd_advance_status(struct ssd *ssd, struct ppa *ppa, struct
+         lun->next_lun_avail_time = nand_stime + spp->blk_er_lat;
+ 
+         lat = lun->next_lun_avail_time - cmd_stime;
++        ssd->stat_erase++;
+         break;
+ 
+     default:
+         ftl_err("Unsupported NAND command: 0x%x\n", c);
+     }
++    seqlock_write_end(&ssd->topology_state_seq);
+ 
+     return lat;
+ }
+ 
+ /* update SSD status about one page from PG_VALID -> PG_INVALID */
++static bool line_is_in_full_list(struct line_mgmt *lm, struct line *target)
++{
++    struct line *line;
++
++    QTAILQ_FOREACH(line, &lm->full_line_list, entry) {
++        if (line == target) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ static void mark_page_invalid(struct ssd *ssd, struct ppa *ppa)
+ {
+     struct line_mgmt *lm = &ssd->lm;
+@@ -551,7 +1166,10 @@ static void mark_page_invalid(struct ssd *ssd, struct ppa *ppa)
+     ftl_assert(line->ipc >= 0 && line->ipc < spp->pgs_per_line);
+     if (line->vpc == spp->pgs_per_line) {
+         ftl_assert(line->ipc == 0);
+-        was_full_line = true;
++        /* An open line can become physically full before its last channel
++         * cursor closes it.  Only remove a line that is actually linked in
++         * full_line_list; the open line will be classified when it closes. */
++        was_full_line = line_is_in_full_list(lm, line);
+     }
+     line->ipc++;
+     ftl_assert(line->vpc > 0 && line->vpc <= spp->pgs_per_line);
+@@ -594,6 +1212,195 @@ static void mark_page_valid(struct ssd *ssd, struct ppa *ppa)
+     line->vpc++;
+ }
+ 
++/* Reserve an unused physical page as layout padding. */
++static void mark_page_padding(struct ssd *ssd, struct ppa *ppa)
++{
++    struct nand_page *pg = get_pg(ssd, ppa);
++    struct nand_block *blk = get_blk(ssd, ppa);
++    struct line *line = get_line(ssd, ppa);
++
++    ftl_assert(pg->status == PG_FREE);
++    pg->status = PG_INVALID;
++    blk->ipc++;
++    line->ipc++;
++    ssd->stat_padding_pages++;
++}
++
++static bool logical_channel_line_complete(struct ssd *ssd)
++{
++    int ch;
++
++    for (ch = 0; ch < ssd->sp.nchs; ch++) {
++        if (!ssd->channel_wp[ch].line_done) {
++            return false;
++        }
++    }
++    return true;
++}
++
++static void advance_logical_channel_line(struct ssd *ssd)
++{
++    struct ssdparams *spp = &ssd->sp;
++    struct write_pointer *wpp = &ssd->wp;
++    struct line_mgmt *lm = &ssd->lm;
++    int ch;
++
++    ftl_assert(logical_channel_line_complete(ssd));
++    ftl_assert(wpp->curline->vpc + wpp->curline->ipc ==
++               spp->pgs_per_line);
++
++    if (wpp->curline->vpc == spp->pgs_per_line) {
++        ftl_assert(wpp->curline->ipc == 0);
++        QTAILQ_INSERT_TAIL(&lm->full_line_list, wpp->curline, entry);
++        lm->full_line_cnt++;
++    } else {
++        ftl_assert(wpp->curline->ipc > 0);
++        pqueue_insert(lm->victim_line_pq, wpp->curline);
++        lm->victim_line_cnt++;
++    }
++
++    wpp->curline = get_next_free_line(ssd);
++    if (!wpp->curline) {
++        abort();
++    }
++    wpp->blk = wpp->curline->id;
++    wpp->ch = 0;
++    wpp->lun = 0;
++    wpp->pg = 0;
++    wpp->pl = 0;
++
++    for (ch = 0; ch < spp->nchs; ch++) {
++        ssd->channel_wp[ch].lun = 0;
++        ssd->channel_wp[ch].pg = 0;
++        ssd->channel_wp[ch].pl = 0;
++        ssd->channel_wp[ch].line_done = false;
++    }
++}
++
++static struct ppa get_new_page_for_channel(struct ssd *ssd, int channel)
++{
++    struct channel_write_pointer *cwp = &ssd->channel_wp[channel];
++    struct ppa ppa;
++
++    check_addr(channel, ssd->sp.nchs);
++    ftl_assert(!cwp->line_done);
++    ppa.ppa = 0;
++    ppa.g.ch = channel;
++    ppa.g.lun = cwp->lun;
++    ppa.g.pg = cwp->pg;
++    ppa.g.blk = ssd->wp.blk;
++    ppa.g.pl = cwp->pl;
++    return ppa;
++}
++
++static void advance_channel_write_pointer(struct ssd *ssd, int channel)
++{
++    struct ssdparams *spp = &ssd->sp;
++    struct channel_write_pointer *cwp = &ssd->channel_wp[channel];
++
++    check_addr(channel, spp->nchs);
++    ftl_assert(!cwp->line_done);
++    if (spp->enable_intrapage_alignment || spp->natural_plane_first) {
++        /* Plane-first: boundary padding is enabled only by intrapage alignment. */
++        cwp->pl++;
++        if (cwp->pl == spp->pls_per_lun) {
++            cwp->pl = 0;
++            cwp->lun++;
++            if (cwp->lun == spp->luns_per_ch) {
++                cwp->lun = 0;
++                cwp->pg++;
++            }
++        }
++    } else {
++        /* Baseline: keep the channel fixed, but rotate LUN before plane. */
++        cwp->lun++;
++        if (cwp->lun == spp->luns_per_ch) {
++            cwp->lun = 0;
++            cwp->pl++;
++            if (cwp->pl == spp->pls_per_lun) {
++                cwp->pl = 0;
++                cwp->pg++;
++            }
++        }
++    }
++    if (cwp->pg == spp->pgs_per_blk) {
++        cwp->pg = 0;
++        cwp->line_done = true;
++        if (logical_channel_line_complete(ssd)) {
++            advance_logical_channel_line(ssd);
++        }
++    }
++}
++
++/* A skewed overwrite/GC stream can finish one channel before the others.
++ * Close the shared line with padding before reusing that channel. */
++static void ensure_channel_write_pointer_available(struct ssd *ssd,
++                                                   int channel)
++{
++    struct line *line;
++    int ch;
++
++    check_addr(channel, ssd->sp.nchs);
++    if (!ssd->channel_wp[channel].line_done) {
++        return;
++    }
++
++    line = ssd->wp.curline;
++    for (ch = 0; ch < ssd->sp.nchs && ssd->wp.curline == line; ch++) {
++        while (ssd->wp.curline == line && !ssd->channel_wp[ch].line_done) {
++            struct ppa padding = get_new_page_for_channel(ssd, ch);
++            mark_page_padding(ssd, &padding);
++            advance_channel_write_pointer(ssd, ch);
++        }
++    }
++    ftl_assert(!ssd->channel_wp[channel].line_done);
++}
++
++static void align_channel_write_pointer_for_multiplane(struct ssd *ssd,
++                                                       int channel,
++                                                       int npages)
++{
++    struct channel_write_pointer *cwp;
++
++    ftl_assert(npages > 0 && npages <= ssd->sp.pls_per_lun);
++    ensure_channel_write_pointer_available(ssd, channel);
++    cwp = &ssd->channel_wp[channel];
++    /* Every 16-KiB logical-page boundary starts at plane 0.  This also
++     * handles filesystems that split one logical page into 3+1 or 1+3 I/Os. */
++    while (cwp->pl != 0) {
++        struct ppa padding = get_new_page_for_channel(ssd, channel);
++        mark_page_padding(ssd, &padding);
++        advance_channel_write_pointer(ssd, channel);
++        ensure_channel_write_pointer_available(ssd, channel);
++        cwp = &ssd->channel_wp[channel];
++    }
++    while (cwp->pl + npages > ssd->sp.pls_per_lun) {
++        struct ppa padding = get_new_page_for_channel(ssd, channel);
++        mark_page_padding(ssd, &padding);
++        advance_channel_write_pointer(ssd, channel);
++        ensure_channel_write_pointer_available(ssd, channel);
++        cwp = &ssd->channel_wp[channel];
++    }
++}
++
++/*
++ * A group may not cross a plane-set boundary.  If previous single-page or GC
++ * writes leave too few planes in the current die, reserve those pages as
++ * padding and begin the group at plane 0 of the next die.
++ */
++static void align_write_pointer_for_multiplane(struct ssd *ssd, int npages)
++{
++    struct write_pointer *wpp = &ssd->wp;
++    struct ssdparams *spp = &ssd->sp;
++
++    ftl_assert(npages > 1 && npages <= spp->pls_per_lun);
++    while (wpp->pl + npages > spp->pls_per_lun) {
++        struct ppa padding = get_new_page(ssd);
++        mark_page_padding(ssd, &padding);
++        ssd_advance_write_pointer(ssd);
++    }
++}
++
+ static void mark_block_free(struct ssd *ssd, struct ppa *ppa)
+ {
+     struct ssdparams *spp = &ssd->sp;
+@@ -634,7 +1441,13 @@ static uint64_t gc_write_page(struct ssd *ssd, struct ppa *old_ppa)
+     uint64_t lpn = get_rmap_ent(ssd, old_ppa);
+ 
+     ftl_assert(valid_lpn(ssd, lpn));
+-    new_ppa = get_new_page(ssd);
++    if (ssd->sp.logical_page_channel_first) {
++        int channel = old_ppa->g.ch;
++        ensure_channel_write_pointer_available(ssd, channel);
++        new_ppa = get_new_page_for_channel(ssd, channel);
++    } else {
++        new_ppa = get_new_page(ssd);
++    }
+     /* update maptbl */
+     set_maptbl_ent(ssd, lpn, &new_ppa);
+     /* update rmap */
+@@ -642,8 +1455,21 @@ static uint64_t gc_write_page(struct ssd *ssd, struct ppa *old_ppa)
+ 
+     mark_page_valid(ssd, &new_ppa);
+ 
++    /* The old page remains PG_VALID until its victim block is erased.  Log
++     * the mapping transition here, then correlate it with GC_ERASE below. */
++    if (ssd->sp.enable_multiplane_trace) {
++        ftl_assert(get_maptbl_ent(ssd, lpn).ppa == new_ppa.ppa);
++        ftl_assert(get_rmap_ent(ssd, &new_ppa) == lpn);
++        relocation_log_write(lpn, old_ppa, &new_ppa, new_ppa.ppa,
++                             get_rmap_ent(ssd, &new_ppa));
++    }
++
+     /* need to advance the write pointer here */
+-    ssd_advance_write_pointer(ssd);
++    if (ssd->sp.logical_page_channel_first) {
++        advance_channel_write_pointer(ssd, new_ppa.g.ch);
++    } else {
++        ssd_advance_write_pointer(ssd);
++    }
+ 
+     if (ssd->sp.enable_gc_delay) {
+         struct nand_cmd gcw;
+@@ -660,7 +1486,9 @@ static uint64_t gc_write_page(struct ssd *ssd, struct ppa *old_ppa)
+ #endif
+ 
+     new_lun = get_lun(ssd, &new_ppa);
++    seqlock_write_begin(&ssd->topology_state_seq);
+     new_lun->gc_endtime = new_lun->next_lun_avail_time;
++    seqlock_write_end(&ssd->topology_state_seq);
+ 
+     return 0;
+ }
+@@ -727,13 +1555,14 @@ static int do_gc(struct ssd *ssd, bool force)
+     struct ssdparams *spp = &ssd->sp;
+     struct nand_lun *lunp;
+     struct ppa ppa;
+-    int ch, lun;
++    int ch, lun, pl;
+ 
+     victim_line = select_victim_line(ssd, force);
+     if (!victim_line) {
+         return -1;
+     }
+ 
++    ppa.ppa = 0;
+     ppa.g.blk = victim_line->id;
+     ftl_debug("GC-ing line:%d,ipc=%d,victim=%d,full=%d,free=%d\n", ppa.g.blk,
+               victim_line->ipc, ssd->lm.victim_line_cnt, ssd->lm.full_line_cnt,
+@@ -742,22 +1571,29 @@ static int do_gc(struct ssd *ssd, bool force)
+     /* copy back valid data */
+     for (ch = 0; ch < spp->nchs; ch++) {
+         for (lun = 0; lun < spp->luns_per_ch; lun++) {
+-            ppa.g.ch = ch;
+-            ppa.g.lun = lun;
+-            ppa.g.pl = 0;
+-            lunp = get_lun(ssd, &ppa);
+-            clean_one_block(ssd, &ppa);
+-            mark_block_free(ssd, &ppa);
+-
+-            if (spp->enable_gc_delay) {
+-                struct nand_cmd gce;
+-                gce.type = GC_IO;
+-                gce.cmd = NAND_ERASE;
+-                gce.stime = 0;
+-                ssd_advance_status(ssd, &ppa, &gce);
+-            }
++            for (pl = 0; pl < spp->pls_per_lun; pl++) {
++                ppa.g.ch = ch;
++                ppa.g.lun = lun;
++                ppa.g.pl = pl;
++                lunp = get_lun(ssd, &ppa);
++                clean_one_block(ssd, &ppa);
++                mark_block_free(ssd, &ppa);
++                if (spp->enable_multiplane_trace) {
++                    gc_erase_log_write(&ppa);
++                }
+ 
+-            lunp->gc_endtime = lunp->next_lun_avail_time;
++                if (spp->enable_gc_delay) {
++                    struct nand_cmd gce;
++                    gce.type = GC_IO;
++                    gce.cmd = NAND_ERASE;
++                    gce.stime = 0;
++                    ssd_advance_status(ssd, &ppa, &gce);
++                }
++
++                seqlock_write_begin(&ssd->topology_state_seq);
++                lunp->gc_endtime = lunp->next_lun_avail_time;
++                seqlock_write_end(&ssd->topology_state_seq);
++            }
+         }
+     }
+ 
+@@ -767,56 +1603,701 @@ static int do_gc(struct ssd *ssd, bool force)
+     return 0;
+ }
+ 
++static enum mp_check_result check_multiplane_group(struct ssd *ssd,
++                                                    struct ppa *ppa_list,
++                                                    int npages)
++{
++    int i, j;
++
++    for (i = 0; i < npages; i++) {
++        if (!mapped_ppa(&ppa_list[i])) {
++            return MP_CHECK_UNMAPPED;
++        }
++        if (!valid_ppa(ssd, &ppa_list[i])) {
++            return MP_CHECK_INVALID_PPA;
++        }
++        if (get_pg(ssd, &ppa_list[i])->status != PG_VALID) {
++            return MP_CHECK_INVALID_PAGE;
++        }
++    }
++
++    for (i = 1; i < npages; i++) {
++        if (ppa_list[i].g.ch != ppa_list[0].g.ch ||
++            ppa_list[i].g.lun != ppa_list[0].g.lun) {
++            return MP_CHECK_DIFFERENT_DIE;
++        }
++        if (ppa_list[i].g.blk != ppa_list[0].g.blk) {
++            return MP_CHECK_DIFFERENT_BLOCK;
++        }
++        if (ppa_list[i].g.pg != ppa_list[0].g.pg) {
++            return MP_CHECK_DIFFERENT_PAGE;
++        }
++        for (j = 0; j < i; j++) {
++            if (ppa_list[i].g.pl == ppa_list[j].g.pl) {
++                return MP_CHECK_DUPLICATE_PLANE;
++            }
++        }
++    }
++
++    return MP_CHECK_OK;
++}
++
++static void trace_multiplane_group(struct ssd *ssd, uint64_t group_lpn,
++                                   struct ppa *ppa_list, int npages,
++                                   enum mp_check_result result)
++{
++    int i;
++
++    if (!ssd->read_log || ssd->stat_mp_trace_rows >= MP_TRACE_MAX_ROWS) {
++        return;
++    }
++
++    for (i = 0; i < npages &&
++         ssd->stat_mp_trace_rows < MP_TRACE_MAX_ROWS; i++) {
++        struct ppa *ppa = &ppa_list[i];
++        fprintf(ssd->read_log,
++                "%"PRIu64" %"PRIu64" %d %d %"PRIu64" %"PRIu64
++                " %"PRIu64" %"PRIu64" %"PRIu64"\n",
++                ssd->stat_mp_trace_rows, group_lpn, i, result,
++                (uint64_t)ppa->g.ch, (uint64_t)ppa->g.lun,
++                (uint64_t)ppa->g.pl, (uint64_t)ppa->g.blk,
++                (uint64_t)ppa->g.pg);
++        ssd->stat_mp_trace_rows++;
++    }
++    fflush(ssd->read_log);
++}
++
++static void trace_service_group(struct ssd *ssd, uint64_t request_id,
++                                NvmeRequest *req, uint64_t group_lpn,
++                                int actual_channel, uint64_t service_start,
++                                uint64_t service_end, uint64_t channel_wait,
++                                uint64_t die_wait, int physical_pages,
++                                int nand_commands, int array_rounds,
++                                bool mp_success, int mp_group_size,
++                                int fallback_reason)
++{
++    struct ssdparams *spp = &ssd->sp;
++    uint64_t logical_page_id;
++    int target_channel;
++
++    if (!ssd->service_log ||
++        ssd->stat_service_trace_rows >= SERVICE_TRACE_MAX_ROWS) {
++        return;
++    }
++
++    logical_page_id = group_lpn / (uint64_t)spp->superpage_npages;
++    target_channel = (int)(logical_page_id % (uint64_t)spp->nchs);
++    fprintf(ssd->service_log,
++            "%"PRIu64",%"PRIu64",%u,%"PRIu64",%"PRIu64
++            ",%d,%d,%"PRIu64",%"PRIu64",%"PRIu64",%"PRIu64
++            ",%"PRIu64",%d,%d,%d,%d,%d,%d\n",
++            request_id, req->slba, req->nlb, logical_page_id, group_lpn,
++            target_channel, actual_channel, (uint64_t)req->stime,
++            service_start, service_end, channel_wait, die_wait,
++            physical_pages, nand_commands, array_rounds,
++            mp_success ? 1 : 0, mp_group_size, fallback_reason);
++    ssd->stat_service_trace_rows++;
++    fflush(ssd->service_log);
++}
++
++/* One array-sensing round on a single die, then one transfer per page. */
++static uint64_t ssd_read_multiplane(struct ssd *ssd, struct ppa *ppa_list,
++                                     int npages, uint64_t cmd_stime)
++{
++    struct ssdparams *spp = &ssd->sp;
++    struct nand_lun *lun = get_lun(ssd, &ppa_list[0]);
++    struct ssd_channel *ch = get_ch(ssd, &ppa_list[0]);
++    uint64_t nand_start = (lun->next_lun_avail_time > cmd_stime) ?
++                          lun->next_lun_avail_time : cmd_stime;
++    uint64_t nand_finish = nand_start + spp->pg_rd_lat;
++    uint64_t ch_start;
++    uint64_t ch_finish;
++
++    seqlock_write_begin(&ssd->topology_state_seq);
++    lun->next_lun_avail_time = nand_finish;
++
++    /* All plane registers share the die's channel, so transfer serializes. */
++    ch_start = (ch->next_ch_avail_time > nand_finish) ?
++               ch->next_ch_avail_time : nand_finish;
++    ch_finish = ch_start + (uint64_t)npages * spp->ch_xfer_lat;
++    ch->next_ch_avail_time = ch_finish;
++    seqlock_write_end(&ssd->topology_state_seq);
++
++    ssd->stat_user_read += npages;
++    ssd->stat_user_read_rounds++;
++    ssd->stat_mp_read_groups++;
++    ssd->stat_mp_read_pages += npages;
++
++    return ch_finish - cmd_stime;
++}
++
++/*
++ * MQSim-style eligibility: transactions are grouped opportunistically when
++ * their PPAs target one die, one page offset, and distinct planes.  The
++ * logical page numbers do not need to be consecutive.
++ */
++static bool ppa_multiplane_compatible(const struct ppa *base,
++                                      const struct ppa *candidate)
++{
++    return base->g.ch == candidate->g.ch &&
++           base->g.lun == candidate->g.lun &&
++           base->g.pg == candidate->g.pg &&
++           base->g.pl != candidate->g.pl;
++}
++
++static bool ppa_can_join_group(const struct ppa *group, int group_count,
++                               const struct ppa *candidate)
++{
++    int i;
++
++    if (!ppa_multiplane_compatible(&group[0], candidate)) {
++        return false;
++    }
++    for (i = 0; i < group_count; i++) {
++        if (group[i].g.pl == candidate->g.pl) {
++            return false;
++        }
++    }
++    return true;
++}
++
++/* One multi-plane program command: page transfers serialize on the channel,
++ * while the array program latency is paid once for the die. */
++static uint64_t ssd_write_multiplane(struct ssd *ssd, struct ppa *ppa_list,
++                                     int npages, uint64_t cmd_stime)
++{
++    struct ssdparams *spp = &ssd->sp;
++    struct ssd_channel *ch = get_ch(ssd, &ppa_list[0]);
++    struct nand_lun *lun = get_lun(ssd, &ppa_list[0]);
++    uint64_t ch_start = (ch->next_ch_avail_time > cmd_stime) ?
++                        ch->next_ch_avail_time : cmd_stime;
++    uint64_t ch_finish = ch_start + (uint64_t)npages * spp->ch_xfer_lat;
++    uint64_t nand_start = (lun->next_lun_avail_time > ch_finish) ?
++                          lun->next_lun_avail_time : ch_finish;
++
++    seqlock_write_begin(&ssd->topology_state_seq);
++    lun->next_lun_avail_time = nand_start + spp->pg_wr_lat;
++    ch->next_ch_avail_time = ch_finish;
++    seqlock_write_end(&ssd->topology_state_seq);
++    ssd->stat_user_write += npages;
++    ssd->stat_mp_write_groups++;
++    ssd->stat_mp_write_pages += npages;
++
++    return lun->next_lun_avail_time - cmd_stime;
++}
++
++static uint64_t ssd_read_one_page(struct ssd *ssd, struct ppa *ppa,
++                                  uint64_t cmd_stime)
++{
++    struct nand_cmd srd;
++
++    if (!mapped_ppa(ppa) || !valid_ppa(ssd, ppa) ||
++        get_pg(ssd, ppa)->status != PG_VALID) {
++        return 0;
++    }
++
++    srd.type = USER_IO;
++    srd.cmd = NAND_READ;
++    srd.stime = cmd_stime;
++    return ssd_advance_status(ssd, ppa, &srd);
++}
++
++/* MQSim-style read scheduling for one NVMe request.  The real MQSim groups
++ * transactions waiting in a per-chip queue; FEMU's synchronous FTL has no
++ * equivalent queue boundary, so the request is used as the available batch.
++ */
++static uint64_t ssd_read_mqsim(struct ssd *ssd, uint64_t start_lpn,
++                               uint64_t end_lpn, NvmeRequest *req)
++{
++    struct ssdparams *spp = &ssd->sp;
++    size_t count = (size_t)(end_lpn - start_lpn + 1);
++    struct ppa *ppa_list = g_malloc0(sizeof(*ppa_list) * count);
++    bool *used = g_malloc0(sizeof(*used) * count);
++    uint64_t maxlat = 0;
++    size_t i;
++
++    for (i = 0; i < count; i++) {
++        ppa_list[i] = get_maptbl_ent(ssd, start_lpn + i);
++    }
++
++    for (i = 0; i < count; i++) {
++        struct ppa *group = g_malloc0(sizeof(*group) * spp->superpage_npages);
++        int group_count = 0;
++        size_t j;
++
++        if (used[i]) {
++            g_free(group);
++            continue;
++        }
++        used[i] = true;
++
++        if (!mapped_ppa(&ppa_list[i]) || !valid_ppa(ssd, &ppa_list[i]) ||
++            get_pg(ssd, &ppa_list[i])->status != PG_VALID) {
++            uint64_t lat = ssd_read_one_page(ssd, &ppa_list[i], req->stime);
++            if (lat > maxlat) {
++                maxlat = lat;
++            }
++            g_free(group);
++            continue;
++        }
++
++        group[group_count++] = ppa_list[i];
++        for (j = i + 1; j < count && group_count < spp->superpage_npages; j++) {
++            if (used[j] || !mapped_ppa(&ppa_list[j]) ||
++                !valid_ppa(ssd, &ppa_list[j]) ||
++                get_pg(ssd, &ppa_list[j])->status != PG_VALID ||
++                !ppa_can_join_group(group, group_count, &ppa_list[j])) {
++                continue;
++            }
++            group[group_count++] = ppa_list[j];
++            used[j] = true;
++        }
++
++        if (group_count > 1) {
++            uint64_t lat = ssd_read_multiplane(ssd, group, group_count,
++                                               req->stime);
++            trace_multiplane_group(ssd, start_lpn + i, group, group_count,
++                                   MP_CHECK_OK);
++            if (lat > maxlat) {
++                maxlat = lat;
++            }
++        } else {
++            uint64_t lat = ssd_read_one_page(ssd, &group[0], req->stime);
++            if (lat > maxlat) {
++                maxlat = lat;
++            }
++        }
++        g_free(group);
++    }
++
++    g_free(used);
++    g_free(ppa_list);
++    return maxlat;
++}
++
+ static uint64_t ssd_read(struct ssd *ssd, NvmeRequest *req)
+ {
+     struct ssdparams *spp = &ssd->sp;
+     uint64_t lba = req->slba;
+     int nsecs = req->nlb;
+-    struct ppa ppa;
+-    uint64_t start_lpn = lba / spp->secs_per_pg;
+-    uint64_t end_lpn = (lba + nsecs - 1) / spp->secs_per_pg;
+-    uint64_t lpn;
+-    uint64_t sublat, maxlat = 0;
+-
+-    if (end_lpn >= spp->tt_pgs) {
+-        ftl_err("start_lpn=%"PRIu64",tt_pgs=%d\n", start_lpn, ssd->sp.tt_pgs);
+-    }
+-
+-    /* normal IO read path */
+-    for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
+-        ppa = get_maptbl_ent(ssd, lpn);
+-        if (!mapped_ppa(&ppa) || !valid_ppa(ssd, &ppa)) {
+-            //printf("%s,lpn(%" PRId64 ") not mapped to valid ppa\n", ssd->ssdname, lpn);
+-            //printf("Invalid ppa,ch:%d,lun:%d,blk:%d,pl:%d,pg:%d,sec:%d\n",
+-            //ppa.g.ch, ppa.g.lun, ppa.g.blk, ppa.g.pl, ppa.g.pg, ppa.g.sec);
+-            continue;
++    uint64_t start_lpn, end_lpn, lpn;
++    uint64_t maxlat = 0;
++    uint64_t request_id = ssd->next_request_id++;
++    int spn = spp->superpage_npages;
++
++    if (nsecs <= 0) {
++        ftl_err("ssd_read: invalid nsecs=%d\n", nsecs);
++        return 0;
++    }
++
++    start_lpn = lba / spp->secs_per_pg;
++    end_lpn = (lba + nsecs - 1) / spp->secs_per_pg;
++    if (start_lpn >= (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_read: start_lpn=%"PRIu64" exceeds tt_pgs=%d\n",
++                start_lpn, spp->tt_pgs);
++        return 0;
++    }
++    if (end_lpn >= (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_read: end_lpn=%"PRIu64" exceeds tt_pgs=%d, truncating\n",
++                end_lpn, spp->tt_pgs);
++        end_lpn = spp->tt_pgs - 1;
++    }
++
++    if (spp->superpage_mode == SUPERPAGE_MODE_MQSIM &&
++        spp->enable_multiplane_read && spp->superpage_npages > 1) {
++        return ssd_read_mqsim(ssd, start_lpn, end_lpn, req);
++    }
++
++    lpn = start_lpn;
++    while (lpn <= end_lpn) {
++        uint64_t remaining = end_lpn - lpn + 1;
++
++        /*
++         * Group relative to the NVMe request boundary.  A filesystem extent
++         * need not start at a device LPN divisible by P; physical eligibility
++         * is decided exclusively by check_multiplane_group().
++         */
++        if (spp->enable_multiplane_read && spn > 1 &&
++            remaining >= (uint64_t)spn) {
++            struct ppa *ppa_list = g_malloc0(sizeof(*ppa_list) * spn);
++            enum mp_check_result result;
++            int i;
++
++            for (i = 0; i < spn; i++) {
++                ppa_list[i] = get_maptbl_ent(ssd, lpn + i);
++            }
++            result = check_multiplane_group(ssd, ppa_list, spn);
++            trace_multiplane_group(ssd, lpn, ppa_list, spn, result);
++
++            if (result == MP_CHECK_OK) {
++                struct nand_lun *lun = get_lun(ssd, &ppa_list[0]);
++                struct ssd_channel *ch = get_ch(ssd, &ppa_list[0]);
++                uint64_t nand_start =
++                    (lun->next_lun_avail_time > (uint64_t)req->stime) ?
++                    lun->next_lun_avail_time : (uint64_t)req->stime;
++                uint64_t nand_finish = nand_start + spp->pg_rd_lat;
++                uint64_t ch_start = (ch->next_ch_avail_time > nand_finish) ?
++                                    ch->next_ch_avail_time : nand_finish;
++                uint64_t ch_finish = ch_start +
++                                     (uint64_t)spn * spp->ch_xfer_lat;
++                uint64_t lat = ssd_read_multiplane(ssd, ppa_list, spn,
++                                                   req->stime);
++                trace_service_group(ssd, request_id, req, lpn,
++                                    ppa_list[0].g.ch, nand_start, ch_finish,
++                                    ch_start - nand_finish,
++                                    nand_start - (uint64_t)req->stime,
++                                    spn, 1, 1, true, spn, MP_CHECK_OK);
++                if (lat > maxlat) {
++                    maxlat = lat;
++                }
++            } else {
++                uint64_t first_start = UINT64_MAX;
++                uint64_t last_finish = (uint64_t)req->stime;
++                uint64_t total_ch_wait = 0;
++                uint64_t total_die_wait = 0;
++                int serviced_pages = 0;
++                int actual_channel = -1;
++                ssd->stat_mp_fallback_groups++;
++                ssd->stat_mp_fallback_pages += spn;
++                ssd->stat_mp_fallback_reason[result]++;
++                for (i = 0; i < spn; i++) {
++                    if (mapped_ppa(&ppa_list[i]) &&
++                        valid_ppa(ssd, &ppa_list[i]) &&
++                        get_pg(ssd, &ppa_list[i])->status == PG_VALID) {
++                        struct nand_lun *lun = get_lun(ssd, &ppa_list[i]);
++                        struct ssd_channel *ch = get_ch(ssd, &ppa_list[i]);
++                        uint64_t nand_start =
++                            (lun->next_lun_avail_time >
++                             (uint64_t)req->stime) ?
++                            lun->next_lun_avail_time : (uint64_t)req->stime;
++                        uint64_t nand_finish = nand_start + spp->pg_rd_lat;
++                        uint64_t ch_start =
++                            (ch->next_ch_avail_time > nand_finish) ?
++                            ch->next_ch_avail_time : nand_finish;
++                        uint64_t ch_finish = ch_start + spp->ch_xfer_lat;
++                        if (nand_start < first_start) {
++                            first_start = nand_start;
++                        }
++                        if (ch_finish > last_finish) {
++                            last_finish = ch_finish;
++                        }
++                        total_die_wait += nand_start - (uint64_t)req->stime;
++                        total_ch_wait += ch_start - nand_finish;
++                        if (actual_channel < 0) {
++                            actual_channel = ppa_list[i].g.ch;
++                        } else if (actual_channel != (int)ppa_list[i].g.ch) {
++                            actual_channel = -2;
++                        }
++                        serviced_pages++;
++                    }
++                    uint64_t lat = ssd_read_one_page(ssd, &ppa_list[i],
++                                                     req->stime);
++                    if (lat > maxlat) {
++                        maxlat = lat;
++                    }
++                }
++                if (first_start == UINT64_MAX) {
++                    first_start = (uint64_t)req->stime;
++                }
++                trace_service_group(ssd, request_id, req, lpn,
++                                    actual_channel, first_start, last_finish,
++                                    total_ch_wait, total_die_wait,
++                                    serviced_pages, serviced_pages,
++                                    serviced_pages, false, 0, result);
++            }
++            g_free(ppa_list);
++            lpn += spn;
++        } else {
++            struct ppa ppa = get_maptbl_ent(ssd, lpn);
++            uint64_t service_start = (uint64_t)req->stime;
++            uint64_t service_end = (uint64_t)req->stime;
++            uint64_t channel_wait = 0;
++            uint64_t die_wait = 0;
++            int actual_channel = -1;
++            int serviced_pages = 0;
++            if (mapped_ppa(&ppa) && valid_ppa(ssd, &ppa) &&
++                get_pg(ssd, &ppa)->status == PG_VALID) {
++                struct nand_lun *lun = get_lun(ssd, &ppa);
++                struct ssd_channel *ch = get_ch(ssd, &ppa);
++                uint64_t nand_finish;
++                uint64_t ch_start;
++                service_start =
++                    (lun->next_lun_avail_time > (uint64_t)req->stime) ?
++                    lun->next_lun_avail_time : (uint64_t)req->stime;
++                nand_finish = service_start + spp->pg_rd_lat;
++                ch_start = (ch->next_ch_avail_time > nand_finish) ?
++                           ch->next_ch_avail_time : nand_finish;
++                service_end = ch_start + spp->ch_xfer_lat;
++                channel_wait = ch_start - nand_finish;
++                die_wait = service_start - (uint64_t)req->stime;
++                actual_channel = ppa.g.ch;
++                serviced_pages = 1;
++            }
++            uint64_t lat = ssd_read_one_page(ssd, &ppa, req->stime);
++            trace_service_group(ssd, request_id, req, lpn, actual_channel,
++                                service_start, service_end, channel_wait,
++                                die_wait, serviced_pages, serviced_pages,
++                                serviced_pages, false, serviced_pages, -1);
++            if (lat > maxlat) {
++                maxlat = lat;
++            }
++            lpn++;
++        }
++    }
++
++    return maxlat;
++}
++
++
++
++/* Allocate compatible PPAs; programs remain conservative one-page commands. */
++static uint64_t ssd_write_superpage(struct ssd *ssd, uint64_t lpn_start,
++                                    int npages, NvmeRequest *req)
++{
++    struct ssdparams *spp = &ssd->sp;
++    struct ppa *ppa_list;
++    uint64_t maxlat = 0;
++    int target_channel = -1;
++    int i;
++
++    if (npages <= 0) {
++        return 0;
++    }
++
++    if (lpn_start >= (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_write_superpage: lpn_start=%"PRIu64" exceeds tt_pgs=%d\n",
++                lpn_start, spp->tt_pgs);
++        return 0;
++    }
++    if (lpn_start + npages > (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_write_superpage: lpn_start+npages=%"PRIu64
++                " exceeds tt_pgs=%d, truncating\n",
++                lpn_start + npages, spp->tt_pgs);
++        npages = spp->tt_pgs - lpn_start;
++    }
++
++    if (spp->logical_page_channel_first) {
++        target_channel = (int)((lpn_start /
++                         (uint64_t)spp->superpage_npages) % spp->nchs);
++        ensure_channel_write_pointer_available(ssd, target_channel);
++        if (spp->enable_intrapage_alignment &&
++            lpn_start % (uint64_t)spp->superpage_npages == 0) {
++            align_channel_write_pointer_for_multiplane(ssd, target_channel,
++                                                       npages);
++        }
++        ssd->stat_logical_page_groups++;
++    } else if (!spp->logical_page_channel_first &&
++               npages > 1 && spp->enable_multiplane_align) {
++        align_write_pointer_for_multiplane(ssd, npages);
++    }
++    ppa_list = g_malloc0(sizeof(*ppa_list) * npages);
++
++    for (i = 0; i < npages; i++) {
++        uint64_t cur_lpn = lpn_start + i;
++        struct ppa oldppa = get_maptbl_ent(ssd, cur_lpn);
++        bool overwritten = mapped_ppa(&oldppa) && valid_ppa(ssd, &oldppa);
++
++        if (overwritten) {
++            mark_page_invalid(ssd, &oldppa);
++            set_rmap_ent(ssd, INVALID_LPN, &oldppa);
++        }
++
++        ppa_list[i] = spp->logical_page_channel_first ?
++                      get_new_page_for_channel(ssd, target_channel) :
++                      get_new_page(ssd);
++        if (spp->enable_multiplane_trace) {
++            ppa_log_write("W", cur_lpn, &ppa_list[i]);
++        }
++        set_maptbl_ent(ssd, cur_lpn, &ppa_list[i]);
++        set_rmap_ent(ssd, cur_lpn, &ppa_list[i]);
++        mark_page_valid(ssd, &ppa_list[i]);
++        if (spp->enable_multiplane_trace && overwritten) {
++            ftl_assert(get_maptbl_ent(ssd, cur_lpn).ppa == ppa_list[i].ppa);
++            ftl_assert(get_rmap_ent(ssd, &ppa_list[i]) == cur_lpn);
++            host_update_log_write(cur_lpn, &oldppa, &ppa_list[i]);
++        }
++        if (spp->logical_page_channel_first) {
++            advance_channel_write_pointer(ssd, target_channel);
++        } else {
++            ssd_advance_write_pointer(ssd);
+         }
++    }
+ 
+-        struct nand_cmd srd;
+-        srd.type = USER_IO;
+-        srd.cmd = NAND_READ;
+-        srd.stime = req->stime;
+-        sublat = ssd_advance_status(ssd, &ppa, &srd);
+-        maxlat = (sublat > maxlat) ? sublat : maxlat;
++    if (spp->logical_page_channel_first &&
++        npages == spp->superpage_npages) {
++        enum mp_check_result result =
++            check_multiplane_group(ssd, ppa_list, npages);
++        if (spp->enable_intrapage_alignment && result != MP_CHECK_OK) {
++            ftl_err("internal logical-page alignment error for lpn=%"PRIu64
++                    ", channel=%d, npages=%d, check=%d\n",
++                    lpn_start, target_channel, npages, result);
++            abort();
++        }
++        if (result == MP_CHECK_OK) {
++            ssd->stat_mp_write_groups++;
++            ssd->stat_mp_write_pages += npages;
++        }
++    } else if (!spp->logical_page_channel_first &&
++               npages > 1 && spp->enable_multiplane_align) {
++        enum mp_check_result result =
++            check_multiplane_group(ssd, ppa_list, npages);
++        if (result != MP_CHECK_OK) {
++            ftl_err("internal placement error for lpn=%"PRIu64
++                    ", npages=%d, check=%d\n", lpn_start, npages, result);
++            abort();
++        }
++        ssd->stat_mp_write_groups++;
++        ssd->stat_mp_write_pages += npages;
+     }
+ 
++    /* PlaneANN evaluates reads; do not assume a multi-plane program command. */
++    for (i = 0; i < npages; i++) {
++        struct nand_cmd swr;
++        uint64_t lat;
++
++        swr.type = USER_IO;
++        swr.cmd = NAND_WRITE;
++        swr.stime = req->stime;
++        lat = ssd_advance_status(ssd, &ppa_list[i], &swr);
++        if (lat > maxlat) {
++            maxlat = lat;
++        }
++    }
++
++    g_free(ppa_list);
+     return maxlat;
+ }
+ 
++/* Allocate pages independently (as MQSim's FTL does), then let the backend
++ * scheduler opportunistically combine compatible transactions from this
++ * request.  No write-pointer alignment or logical superpage boundary is used.
++ */
++static uint64_t ssd_write_mqsim(struct ssd *ssd, uint64_t start_lpn,
++                                uint64_t end_lpn, NvmeRequest *req)
++{
++    struct ssdparams *spp = &ssd->sp;
++    size_t count = (size_t)(end_lpn - start_lpn + 1);
++    struct ppa *ppa_list = g_malloc0(sizeof(*ppa_list) * count);
++    uint64_t maxlat = 0;
++    size_t i;
++
++    for (i = 0; i < count; i++) {
++        uint64_t lpn = start_lpn + i;
++        struct ppa oldppa = get_maptbl_ent(ssd, lpn);
++        bool overwritten = mapped_ppa(&oldppa) && valid_ppa(ssd, &oldppa);
++
++        if (overwritten) {
++            mark_page_invalid(ssd, &oldppa);
++            set_rmap_ent(ssd, INVALID_LPN, &oldppa);
++        }
++
++        ppa_list[i] = get_new_page(ssd);
++        if (spp->enable_multiplane_trace) {
++            ppa_log_write("W", lpn, &ppa_list[i]);
++        }
++        set_maptbl_ent(ssd, lpn, &ppa_list[i]);
++        set_rmap_ent(ssd, lpn, &ppa_list[i]);
++        mark_page_valid(ssd, &ppa_list[i]);
++        if (spp->enable_multiplane_trace && overwritten) {
++            ftl_assert(get_maptbl_ent(ssd, lpn).ppa == ppa_list[i].ppa);
++            ftl_assert(get_rmap_ent(ssd, &ppa_list[i]) == lpn);
++            host_update_log_write(lpn, &oldppa, &ppa_list[i]);
++        }
++        ssd_advance_write_pointer(ssd);
++    }
++
++    if (!spp->enable_multiplane_write || spp->superpage_npages <= 1) {
++        for (i = 0; i < count; i++) {
++            struct nand_cmd swr = {
++                .type = USER_IO,
++                .cmd = NAND_WRITE,
++                .stime = req->stime,
++            };
++            uint64_t lat = ssd_advance_status(ssd, &ppa_list[i], &swr);
++            if (lat > maxlat) {
++                maxlat = lat;
++            }
++        }
++        g_free(ppa_list);
++        return maxlat;
++    }
++
++    {
++        bool *used = g_malloc0(sizeof(*used) * count);
++        for (i = 0; i < count; i++) {
++            struct ppa *group = g_malloc0(sizeof(*group) * spp->superpage_npages);
++            int group_count = 0;
++            size_t j;
++
++            if (used[i]) {
++                g_free(group);
++                continue;
++            }
++            used[i] = true;
++            group[group_count++] = ppa_list[i];
++            for (j = i + 1; j < count && group_count < spp->superpage_npages;
++                 j++) {
++                if (used[j] ||
++                    !ppa_can_join_group(group, group_count, &ppa_list[j])) {
++                    continue;
++                }
++                group[group_count++] = ppa_list[j];
++                used[j] = true;
++            }
++
++            if (group_count > 1) {
++                uint64_t lat = ssd_write_multiplane(ssd, group, group_count,
++                                                    req->stime);
++                if (lat > maxlat) {
++                    maxlat = lat;
++                }
++            } else {
++                struct nand_cmd swr = {
++                    .type = USER_IO,
++                    .cmd = NAND_WRITE,
++                    .stime = req->stime,
++                };
++                uint64_t lat = ssd_advance_status(ssd, &group[0], &swr);
++                if (lat > maxlat) {
++                    maxlat = lat;
++                }
++            }
++            g_free(group);
++        }
++        g_free(used);
++    }
++
++    g_free(ppa_list);
++    return maxlat;
++}
++
++
+ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+ {
+     uint64_t lba = req->slba;
+     struct ssdparams *spp = &ssd->sp;
+     int len = req->nlb;
+-    uint64_t start_lpn = lba / spp->secs_per_pg;
+-    uint64_t end_lpn = (lba + len - 1) / spp->secs_per_pg;
+-    struct ppa ppa;
+-    uint64_t lpn;
+-    uint64_t curlat = 0, maxlat = 0;
++    uint64_t start_lpn, end_lpn, lpn;
++    uint64_t maxlat = 0;
++    int sp_npages = spp->superpage_npages;
+     int r;
+ 
+-    if (end_lpn >= spp->tt_pgs) {
+-        ftl_err("start_lpn=%"PRIu64",tt_pgs=%d\n", start_lpn, ssd->sp.tt_pgs);
++    if (len <= 0) {
++        ftl_err("ssd_write: invalid nsecs=%d\n", len);
++        return 0;
++    }
++
++    start_lpn = lba / spp->secs_per_pg;
++    end_lpn = (lba + len - 1) / spp->secs_per_pg;
++    if (start_lpn >= (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_write: start_lpn=%"PRIu64" exceeds tt_pgs=%d\n",
++                start_lpn, spp->tt_pgs);
++        return 0;
++    }
++    if (end_lpn >= (uint64_t)spp->tt_pgs) {
++        ftl_err("ssd_write: end_lpn=%"PRIu64" exceeds tt_pgs=%d, truncating\n",
++                end_lpn, spp->tt_pgs);
++        end_lpn = spp->tt_pgs - 1;
+     }
+ 
+     while (should_gc_high(ssd)) {
+@@ -826,33 +2307,30 @@ static uint64_t ssd_write(struct ssd *ssd, NvmeRequest *req)
+             break;
+     }
+ 
+-    for (lpn = start_lpn; lpn <= end_lpn; lpn++) {
+-        ppa = get_maptbl_ent(ssd, lpn);
+-        if (mapped_ppa(&ppa)) {
+-            /* update old page information first */
+-            mark_page_invalid(ssd, &ppa);
+-            set_rmap_ent(ssd, INVALID_LPN, &ppa);
+-        }
+-
+-        /* new write */
+-        ppa = get_new_page(ssd);
+-        /* update maptbl */
+-        set_maptbl_ent(ssd, lpn, &ppa);
+-        /* update rmap */
+-        set_rmap_ent(ssd, lpn, &ppa);
+-
+-        mark_page_valid(ssd, &ppa);
++    if (spp->superpage_mode == SUPERPAGE_MODE_MQSIM) {
++        return ssd_write_mqsim(ssd, start_lpn, end_lpn, req);
++    }
+ 
+-        /* need to advance the write pointer here */
+-        ssd_advance_write_pointer(ssd);
++    lpn = start_lpn;
++    while (lpn <= end_lpn) {
++        uint64_t remaining = end_lpn - lpn + 1;
++        int npages = 1;
++
++        if (spp->logical_page_channel_first && sp_npages > 1) {
++            uint64_t page_offset = lpn % (uint64_t)sp_npages;
++            uint64_t until_boundary = (uint64_t)sp_npages - page_offset;
++            npages = (int)((remaining < until_boundary) ?
++                           remaining : until_boundary);
++        } else if (sp_npages > 1 && remaining >= (uint64_t)sp_npages) {
++            /* Legacy modes form groups relative to the request boundary. */
++            npages = sp_npages;
++        }
+ 
+-        struct nand_cmd swr;
+-        swr.type = USER_IO;
+-        swr.cmd = NAND_WRITE;
+-        swr.stime = req->stime;
+-        /* get latency statistics */
+-        curlat = ssd_advance_status(ssd, &ppa, &swr);
+-        maxlat = (curlat > maxlat) ? curlat : maxlat;
++        uint64_t lat = ssd_write_superpage(ssd, lpn, npages, req);
++        if (lat > maxlat) {
++            maxlat = lat;
++        }
++        lpn += npages;
+     }
+ 
+     return maxlat;
+diff --git a/hw/femu/bbssd/ftl.h b/hw/femu/bbssd/ftl.h
+index 791f85d73..55a657623 100644
+--- a/hw/femu/bbssd/ftl.h
++++ b/hw/femu/bbssd/ftl.h
+@@ -2,10 +2,104 @@
+ #define __FEMU_FTL_H
+ 
+ #include "../nvme.h"
++#include "qemu/seqlock.h"
+ 
+ #define INVALID_PPA     (~(0ULL))
+ #define INVALID_LPN     (~(0ULL))
+ #define UNMAPPED_PPA    (~(0ULL))
++#define MP_TRACE_FILE   "planeann_mp_trace.log"
++#define MP_TRACE_MAX_ROWS 16000000
++#define SERVICE_TRACE_FILE "planeann_service_trace.csv"
++#define SERVICE_TRACE_MAX_ROWS 4000000
++#define FEMU_TOPOLOGY_ABI_MAGIC 0x544f504fU /* "TOPO" */
++#define FEMU_TOPOLOGY_ABI_VERSION 1U
++#define FEMU_TOPOLOGY_DELTA_CAPACITY 65536U
++
++enum femu_topology_admin_subcommand {
++    FEMU_TOPOLOGY_QUERY_INFO = 9,
++    FEMU_TOPOLOGY_QUERY_MAP = 10,
++    FEMU_TOPOLOGY_QUERY_DELTAS = 11,
++    FEMU_TOPOLOGY_QUERY_RESOURCE_STATE = 12,
++};
++
++enum femu_topology_response_flags {
++    FEMU_TOPOLOGY_FLAG_DELTA_OVERFLOW = 1U << 0,
++};
++
++/* Vendor-admin ABI. All fields are little-endian on the x86 FEMU guest. */
++struct femu_topology_info {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t header_bytes;
++    uint32_t sector_bytes;
++    uint32_t sectors_per_page;
++    uint32_t channels;
++    uint32_t dies_per_channel;
++    uint32_t planes_per_die;
++    uint32_t placement_mode;
++    uint64_t total_lpn;
++    uint64_t mapping_epoch;
++    uint64_t page_read_latency_ns;
++    uint64_t channel_transfer_latency_ns;
++} QEMU_PACKED;
++
++struct femu_topology_map_header {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t header_bytes;
++    uint32_t record_count;
++    uint32_t flags;
++    uint64_t mapping_epoch;
++    uint64_t oldest_delta_epoch;
++} QEMU_PACKED;
++
++struct femu_topology_map_record {
++    uint64_t lpn;
++    uint64_t ppa;
++    uint16_t channel;
++    uint16_t die;
++    uint16_t plane;
++    uint16_t valid;
++    uint32_t block;
++    uint32_t page;
++} QEMU_PACKED;
++
++struct femu_topology_delta_record {
++    uint64_t epoch;
++    struct femu_topology_map_record mapping;
++} QEMU_PACKED;
++
++struct femu_topology_state_header {
++    uint32_t magic;
++    uint16_t version;
++    uint16_t header_bytes;
++    uint32_t channel_count;
++    uint32_t die_count;
++    uint64_t mapping_epoch;
++    uint64_t sample_time_ns;
++} QEMU_PACKED;
++
++struct femu_topology_channel_state {
++    uint16_t channel;
++    uint16_t reserved0;
++    uint32_t reserved1;
++    uint64_t wait_ns;
++    uint64_t gc_wait_ns;
++} QEMU_PACKED;
++
++struct femu_topology_die_state {
++    uint16_t channel;
++    uint16_t die;
++    uint32_t reserved;
++    uint64_t wait_ns;
++    uint64_t gc_wait_ns;
++} QEMU_PACKED;
++
++struct femu_topology_delta_slot {
++    uint64_t epoch;
++    uint64_t lpn;
++    uint64_t ppa;
++};
+ 
+ enum {
+     NAND_READ =  0,
+@@ -42,6 +136,30 @@ enum {
+     FEMU_RESET_ACCT = 5,
+     FEMU_ENABLE_LOG = 6,
+     FEMU_DISABLE_LOG = 7,
++    FEMU_PRINT_STATS = 8,
++};
++
++/* Why a full logical group could not use a multi-plane read. */
++enum mp_check_result {
++    MP_CHECK_OK = 0,
++    MP_CHECK_UNMAPPED,
++    MP_CHECK_INVALID_PPA,
++    MP_CHECK_INVALID_PAGE,
++    MP_CHECK_DIFFERENT_DIE,
++    MP_CHECK_DUPLICATE_PLANE,
++    MP_CHECK_DIFFERENT_BLOCK,
++    MP_CHECK_DIFFERENT_PAGE,
++    MP_CHECK_MAX,
++};
++
++enum placement_mode {
++    PLACEMENT_MODE_SUPERPAGE_CHANNEL_FIRST = 3,
++};
++
++/* Select the multi-plane grouping policy without changing the legacy path. */
++enum superpage_mode {
++    SUPERPAGE_MODE_PLANEANN = 0,
++    SUPERPAGE_MODE_MQSIM = 1,
+ };
+ 
+ 
+@@ -116,6 +234,18 @@ struct ssdparams {
+     int luns_per_ch;  /* # of LUNs per channel */
+     int nchs;         /* # of channels in the SSD */
+ 
++    int superpage_npages; /* pages in one logical multi-plane group */
++    bool enable_multiplane_read; /* issue verified same-die multi-plane reads */
++    bool enable_multiplane_align; /* pad group boundaries in modes 0, 1 and 3 */
++    int superpage_mode; /* 0: PlaneANN request groups, 1: MQSim queue-style groups */
++    bool enable_multiplane_write; /* allow MQSim-style multi-plane program commands */
++    bool enable_multiplane_trace; /* bounded PPA/eligibility traces */
++    bool stripe_placement; /* channel-first placement for striped baseline */
++    bool logical_page_channel_first; /* logical-page-granularity channel selection */
++    bool enable_intrapage_alignment; /* align fragments within selected channel */
++    bool natural_plane_first; /* plane-first order without logical-page alignment */
++    int placement_mode; /* 3: complete superpages rotate channel, then die */
++
+     int pg_rd_lat;    /* NAND page read latency in nanoseconds */
+     int pg_wr_lat;    /* NAND page program latency in nanoseconds */
+     int blk_er_lat;   /* NAND block erase latency in nanoseconds */
+@@ -156,6 +286,7 @@ struct ssdparams {
+     int tt_luns;      /* total # of LUNs in the SSD */
+ };
+ 
++
+ typedef struct line {
+     int id;  /* line id, the same as corresponding block id */
+     int ipc; /* invalid page count in this line */
+@@ -175,6 +306,13 @@ struct write_pointer {
+     int pl;
+ };
+ 
++struct channel_write_pointer {
++    int lun;
++    int pg;
++    int pl;
++    bool line_done;
++};
++
+ struct line_mgmt {
+     struct line *lines;
+     /* free line list, we only need to maintain a list of blk numbers */
+@@ -201,6 +339,7 @@ struct ssd {
+     struct ppa *maptbl; /* page level mapping table */
+     uint64_t *rmap;     /* reverse mapptbl, assume it's stored in OOB */
+     struct write_pointer wp;
++    struct channel_write_pointer *channel_wp;
+     struct line_mgmt lm;
+ 
+     /* lockless ring for communication with NVMe IO thread */
+@@ -208,9 +347,48 @@ struct ssd {
+     struct rte_ring **to_poller;
+     bool *dataplane_started_ptr;
+     QemuThread ftl_thread;
++
++    /* Physical NAND operation and PlaneANN mechanism statistics. */
++    uint64_t stat_user_read;       /* user pages read */
++    uint64_t stat_user_write;      /* user pages programmed */
++    uint64_t stat_gc_read;         /* GC pages read */
++    uint64_t stat_gc_write;        /* GC pages programmed */
++    uint64_t stat_erase;           /* blocks erased */
++    uint64_t stat_user_read_rounds;
++    uint64_t stat_mp_read_groups;
++    uint64_t stat_mp_read_pages;
++    uint64_t stat_mp_fallback_groups;
++    uint64_t stat_mp_fallback_pages;
++    uint64_t stat_mp_fallback_reason[MP_CHECK_MAX];
++    uint64_t stat_mp_write_groups;
++    uint64_t stat_mp_write_pages;
++    uint64_t stat_padding_pages;
++    uint64_t stat_mp_trace_rows;
++    uint64_t stat_logical_page_groups;
++    uint64_t stat_service_trace_rows;
++    uint64_t next_request_id;
++
++    /* Real mapping export for host-side vector-search scheduling. Mapping
++     * changes are serialized; the read hot path never takes this mutex. */
++    QemuMutex topology_lock;
++    uint64_t mapping_epoch;
++    struct femu_topology_delta_slot *topology_deltas;
++
++    /* Queue availability is updated on every NAND operation.  A seqlock lets
++     * the admin path take a coherent snapshot without adding a mutex to the
++     * latency-critical I/O path.  FEMU's FTL thread is the serialized writer. */
++    QemuSeqLock topology_state_seq;
++
++    /* Bounded, relative-path trace used to verify multi-plane eligibility. */
++    FILE *read_log;
++    FILE *service_log;
+ };
+ 
+ void ssd_init(FemuCtrl *n);
++uint16_t femu_topology_query_info(FemuCtrl *n, NvmeCmd *cmd);
++uint16_t femu_topology_query_map(FemuCtrl *n, NvmeCmd *cmd);
++uint16_t femu_topology_query_deltas(FemuCtrl *n, NvmeCmd *cmd);
++uint16_t femu_topology_query_resource_state(FemuCtrl *n, NvmeCmd *cmd);
+ 
+ #ifdef FEMU_DEBUG_FTL
+ #define ftl_debug(fmt, ...) \
+diff --git a/hw/femu/femu.c b/hw/femu/femu.c
+index 82a1b6753..4dea22aac 100644
+--- a/hw/femu/femu.c
++++ b/hw/femu/femu.c
+@@ -673,7 +673,20 @@ static const Property femu_props[] = {
+     DEFINE_PROP_INT32("secs_per_pg", FemuCtrl, bb_params.secs_per_pg, 8),
+     DEFINE_PROP_INT32("pgs_per_blk", FemuCtrl, bb_params.pgs_per_blk, 256),
+     DEFINE_PROP_INT32("blks_per_pl", FemuCtrl, bb_params.blks_per_pl, 256),
+-    DEFINE_PROP_INT32("pls_per_lun", FemuCtrl, bb_params.pls_per_lun, 1),
++    DEFINE_PROP_INT32("pls_per_lun", FemuCtrl, bb_params.pls_per_lun, 2),
++
++    DEFINE_PROP_INT32("superpage_npages", FemuCtrl, bb_params.superpage_npages, 1),
++    DEFINE_PROP_INT32("enable_multiplane_read", FemuCtrl, bb_params.enable_multiplane_read, 0),
++    DEFINE_PROP_INT32("enable_multiplane_align", FemuCtrl, bb_params.enable_multiplane_align, 1),
++    DEFINE_PROP_INT32("superpage_mode", FemuCtrl, bb_params.superpage_mode, 0),
++    DEFINE_PROP_INT32("enable_multiplane_write", FemuCtrl, bb_params.enable_multiplane_write, 0),
++    DEFINE_PROP_INT32("enable_multiplane_trace", FemuCtrl, bb_params.enable_multiplane_trace, 0),
++    DEFINE_PROP_INT32("placement_mode", FemuCtrl, bb_params.placement_mode, 0),
++    DEFINE_PROP_INT32("enable_intrapage_alignment", FemuCtrl,
++                      bb_params.enable_intrapage_alignment, 0),
++    DEFINE_PROP_INT32("natural_plane_first", FemuCtrl,
++                      bb_params.natural_plane_first, 0),
++
+     DEFINE_PROP_INT32("luns_per_ch", FemuCtrl, bb_params.luns_per_ch, 8),
+     DEFINE_PROP_INT32("nchs", FemuCtrl, bb_params.nchs, 8),
+     DEFINE_PROP_INT32("pg_rd_lat", FemuCtrl, bb_params.pg_rd_lat, 40000),
+@@ -682,6 +695,7 @@ static const Property femu_props[] = {
+     DEFINE_PROP_INT32("ch_xfer_lat", FemuCtrl, bb_params.ch_xfer_lat, 0),
+     DEFINE_PROP_INT32("gc_thres_pcent", FemuCtrl, bb_params.gc_thres_pcent, 75),
+     DEFINE_PROP_INT32("gc_thres_pcent_high", FemuCtrl, bb_params.gc_thres_pcent_high, 95),
++
+ };
+ 
+ static const VMStateDescription femu_vmstate = {
+diff --git a/hw/femu/nvme-io.c b/hw/femu/nvme-io.c
+index 951e38b84..18cd8d5e2 100644
+--- a/hw/femu/nvme-io.c
++++ b/hw/femu/nvme-io.c
+@@ -89,6 +89,8 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
+                 }
+             }
+         } else {
++            struct rte_ring *completion_ring = n->to_ftl[index_poller];
++
+             femu_err("Error IO processed! opcode=0x%x, status=0x%x\n", 
+                      cmd.opcode, status);
+             req->status = status;
+@@ -99,6 +101,16 @@ static void nvme_process_sq_io(void *opaque, int index_poller)
+                 req->dsm_ranges = NULL;
+                 req->dsm_nr_ranges = 0;
+             }
++
++            /* Invalid commands still consume an SQ slot and need a CQE. */
++            if (BBSSD(n) || ZNSSD(n)) {
++                completion_ring = n->to_poller[index_poller];
++            }
++            int rc = femu_ring_enqueue(completion_ring, (void *)&req, 1);
++            if (rc != 1) {
++                femu_err("enqueue error completion failed, ret=%d\n", rc);
++                abort();
++            }
+         }
+ 
+         processed++;
+diff --git a/hw/femu/nvme.h b/hw/femu/nvme.h
+index dc7c51bd8..5fe5b5e00 100644
+--- a/hw/femu/nvme.h
++++ b/hw/femu/nvme.h
+@@ -328,6 +328,7 @@ enum NvmeAdminCommands {
+     NVME_ADM_CMD_SECURITY_RECV  = 0x82,
+     NVME_ADM_CMD_SET_DB_MEMORY  = 0x7c,
+     NVME_ADM_CMD_FEMU_DEBUG     = 0xee,
++    NVME_ADM_CMD_FEMU_TOPOLOGY  = 0xe6,
+     NVME_ADM_CMD_FEMU_FLIP      = 0xef,
+ };
+ 
+@@ -1161,6 +1162,17 @@ typedef struct BbCtrlParams {
+     int pls_per_lun;
+     int luns_per_ch;
+     int nchs;
++    int superpage_npages;
++    int enable_multiplane_read;
++    int enable_multiplane_align;
++    int superpage_mode;
++    int enable_multiplane_write;
++    int enable_multiplane_trace;
++    /* 0=plane-first, 1=4K stripe, 2=logical-page channel-first,
++     * 3=superpage channel-first (plane -> channel -> die -> page). */
++    int placement_mode;
++    int enable_intrapage_alignment; /* mode 2: align fragments within channel */
++    int natural_plane_first; /* mode 2: plane-first without boundary alignment */
+ 
+     int pg_rd_lat;
+     int pg_wr_lat;

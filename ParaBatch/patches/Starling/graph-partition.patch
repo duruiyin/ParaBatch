@@ -1,0 +1,15 @@
+--- a/graph_partition/include/partitioner.h
++++ b/graph_partition/include/partitioner.h
+@@ -43,8 +43,11 @@
+ #ifndef ROUND_UP
+ #define ROUND_UP(X, Y) (((uint64_t)(X) / (Y)) + ((uint64_t)(X) % (Y) != 0)) * (Y)
+ #endif  // !ROUND_UP
++#ifndef DISKANN_SECTOR_LEN
++#define DISKANN_SECTOR_LEN 8192
++#endif
+ #ifndef SECTOR_LEN
+-#define SECTOR_LEN (_u64)4096
++#define SECTOR_LEN (_u64) DISKANN_SECTOR_LEN
+ #endif  // !SECTOR_LEN
+ 
+ namespace GP {

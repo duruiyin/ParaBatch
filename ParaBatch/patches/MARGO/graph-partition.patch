@@ -1,0 +1,43 @@
+--- a/graph_partition/include/partitioner.h
++++ b/graph_partition/include/partitioner.h
+@@ -44,7 +44,10 @@
+ #define ROUND_UP(X, Y) (((uint64_t)(X) / (Y)) + ((uint64_t)(X) % (Y) != 0)) * (Y)
+ #endif  // !ROUND_UP
+ #ifndef SECTOR_LEN
+-#define SECTOR_LEN (_u64)4096
++#ifndef DISKANN_SECTOR_LEN
++#define DISKANN_SECTOR_LEN 4096
++#endif
++#define SECTOR_LEN (_u64) DISKANN_SECTOR_LEN
+ #endif  // !SECTOR_LEN
+ 
+ namespace GP {
+@@ -124,6 +127,8 @@
+     if (load_disk) {
+       if (std::string(data_type) == std::string("uint8")) {
+         load_disk_index<uint8_t>(indexName, BS);
++      } else if (std::string(data_type) == std::string("uint16")) {
++        load_disk_index<uint16_t>(indexName, BS);
+       } else if (std::string(data_type) == std::string("float")) {
+         load_disk_index<float>(indexName, BS);
+       } else {
+--- a/graph_partition/src/partitioner.cpp
++++ b/graph_partition/src/partitioner.cpp
+@@ -21,7 +21,7 @@
+   po::options_description desc{"Arguments"};
+   try {
+     desc.add_options()("help,h", "print information");
+-    desc.add_options()("data_type", po::value<std::string>(&data_type)->required(), "data type <int8/uint8/float>");
++    desc.add_options()("data_type", po::value<std::string>(&data_type)->required(), "data type <int8/uint8/uint16/float>");
+     desc.add_options()("index_file", po::value<std::string>(&index_file)->required(),
+                        "diskann diskann index or mem index");
+     desc.add_options()("gp_file", po::value<std::string>(&gp_file)->required(), "output gp file");
+@@ -30,7 +30,7 @@
+                        "threads_nums");
+     desc.add_options()("lock_nums", po::value<unsigned>(&lock_nums)->default_value(0),
+                        "lock node nums, the lock nodes will not participate in the follow LDG paritioning");
+-    desc.add_options()("block_size,B", po::value<unsigned>(&block_size)->default_value(1),
++    desc.add_options()("block_size,B", po::value<unsigned>(&block_size)->default_value(1),//修改block_size大小
+                        "block size for one partition, 1 for 4KB, 2 for 8KB and so on.");
+     desc.add_options()("ldg_times,L", po::value<unsigned>(&ldg_times)->default_value(4),
+                        "exec ldg partition alg times, usually 8 is enough.");

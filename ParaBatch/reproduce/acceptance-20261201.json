@@ -1,0 +1,117 @@
+{
+  "acceptance": {
+    "status": "PASS",
+    "mapping_stable": true,
+    "dedicated_vm_stopped": true,
+    "results": {
+      "baseline": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 569,
+        "slots": 4358,
+        "slot_tries": 4358,
+        "nand_pages": 4358,
+        "candidate_scope": null
+      },
+      "channel": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 580,
+        "slots": 4418,
+        "slot_tries": 36125,
+        "nand_pages": 4418,
+        "candidate_scope": null
+      },
+      "die": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 571,
+        "slots": 4362,
+        "slot_tries": 5100,
+        "nand_pages": 4362,
+        "candidate_scope": null
+      },
+      "grouped": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 576,
+        "slots": 4389,
+        "slot_tries": 10102,
+        "nand_pages": 4389,
+        "candidate_scope": 20
+      }
+    }
+  },
+  "build_inputs": {
+    "diskann_commit": "78256bbab4685e1774e78d331e081a153be26823",
+    "diskann_archive_sha256": "9238c3d84c87951d91c6b3fb713fdcd1884f85aef155b3c6c622664d4b55bf6d",
+    "patches": {
+      "multilevel.patch": "5f9e787a11b77ef9dbe47524b04d0638b9dad7c1bf26403fa1757f5d19d5b6e0",
+      "channel.patch": "76ddcd5bfaf26b57bf671bc972231b4cf4feabc4d0d8a79f642a8a09aa8ed395",
+      "die.patch": "84cd10f22a6669888d8ec1d51615aad3bfc6bec45b2d373ba9372cc01516b217"
+    },
+    "femu_sha256": "16dab9a904220374b75de85db3eeb56b03b8027d35eca920fb1733071a894f27",
+    "inputs": {
+      "sift100k_base.fbin": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+      "sift100k_query.fbin": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65",
+      "sift100k_gt100.bin": "ba2aeb5124ac48f3220f62879ddc2ce642a7149b31e6f685d1be410b07d37597"
+    },
+    "index": {
+      "sift100k_disk.index": "8131d6c130cbeca060caa0e6a6ef0ec0d4ce22285005366ff5cbd9d8a0ffff59",
+      "sift100k_pq_compressed.bin": "b7cb6cc6d38732b42f6388f29099b9a30bdd29b2fb4ba7d3806d70ac38752f99",
+      "sift100k_pq_pivots.bin": "7b6185f16d80372509de6662bead1a4be9d890a5e1244d80199a77055a6a8d5d",
+      "sift100k_sample_data.bin": "f9d114eee35ba71b88aa710f5b27904ceedb06726c164200fce672053e82e044",
+      "sift100k_sample_ids.bin": "78c43fc89198de05cd63b0eeeb207961348852083b7db8e41ad8b4f2a6ba4a8e"
+    }
+  },
+  "diskann_builds": {
+    "channel": {
+      "binary_sha256": "b041dc859db11059d02b86d521f50605135fa4282fa1bc49ce3d2b2819403819",
+      "source_input_sha256": [
+        [
+          "9238c3d84c87951d91c6b3fb713fdcd1884f85aef155b3c6c622664d4b55bf6d",
+          "upstream.tar.gz"
+        ],
+        [
+          "76ddcd5bfaf26b57bf671bc972231b4cf4feabc4d0d8a79f642a8a09aa8ed395",
+          "channel.patch"
+        ]
+      ]
+    },
+    "die": {
+      "binary_sha256": "69ce82e2d1fcf290c3306b789943e8a2f18592ea9897ff81d0f0c9ceed1b6058",
+      "source_input_sha256": [
+        [
+          "9238c3d84c87951d91c6b3fb713fdcd1884f85aef155b3c6c622664d4b55bf6d",
+          "upstream.tar.gz"
+        ],
+        [
+          "84cd10f22a6669888d8ec1d51615aad3bfc6bec45b2d373ba9372cc01516b217",
+          "die.patch"
+        ]
+      ]
+    },
+    "grouped": {
+      "binary_sha256": "a2b3724e46b35c7b5c6f73820ced0d4425c5163264601d2787154db7c162276b",
+      "source_input_sha256": [
+        [
+          "9238c3d84c87951d91c6b3fb713fdcd1884f85aef155b3c6c622664d4b55bf6d",
+          "upstream.tar.gz"
+        ],
+        [
+          "5f9e787a11b77ef9dbe47524b04d0638b9dad7c1bf26403fa1757f5d19d5b6e0",
+          "multilevel.patch"
+        ]
+      ]
+    }
+  },
+  "host_toolchain": "FEMU base 2aabb37c64229287fb5f6744a8ed856b8e91bce4\n2249165ab3b99e360b5f9a35ba120acc4b044c165c75dc10817feac75c2b487b  patches/FEMU/working-tree-vs-base.patch\ngcc (Ubuntu 12.3.0-1ubuntu1~22.04.3) 12.3.0\nCopyright (C) 2022 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\n1.10.1\nPython 3.10.12\nLinux 6.8.0-138-generic x86_64\n2.72.4\n4.6.1\n0.40.0\nf5772a62ec52591ff6870b7e8ef32482371f22c6\nb64af41c3276f97f0e181920400ee056b9c88037\ne7af9751d9f9fd3b47911f51a5cfd08af256a9ab\n",
+  "guest_toolchain": "cmake version 3.16.3\n\nCMake suite maintained and supported by Kitware (kitware.com/cmake).\nc++ (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0\nCopyright (C) 2019 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\nPython 3.8.10\nnvme version 1.13.48.g33c6\nLinux 5.4.0-216-generic\n",
+  "femu_version": "QEMU emulator version 10.1.0\nCopyright (c) 2003-2025 Fabrice Bellard and the QEMU Project developers\n",
+  "shutdown": {
+    "status": "STOPPED",
+    "backing_unchanged": true,
+    "dedicated_instance_only": true
+  },
+  "mapping_sha256": "b51199984a6b0a412d4770ed7455644d1dfa5cd2d9297ebdf4aeeeb1945432b4"
+}

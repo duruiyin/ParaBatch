@@ -1,0 +1,955 @@
+diff --git a/apps/search_disk_index.cpp b/apps/search_disk_index.cpp
+index 6b0793d..de25a45 100644
+--- a/apps/search_disk_index.cpp
++++ b/apps/search_disk_index.cpp
+@@ -1,3 +1,6 @@
++#include "retry_limit.h"
++#include "retry_probe_trace.h"
++#include "controlled_cache.h"
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT license.
+ 
+@@ -11,6 +14,9 @@
+ #include "partition.h"
+ #include "pq_flash_index.h"
+ #include "timer.h"
++#include "baseline_profiler.h"
++#include "diskann_conflict_pilot.h"
++#include <iomanip>
+ #include "percentile_stats.h"
+ #include "program_options_utils.hpp"
+ 
+@@ -121,10 +127,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+ 
+     std::vector<uint32_t> node_list;
+     diskann::cout << "Caching " << num_nodes_to_cache << " nodes around medoid(s)" << std::endl;
+-    _pFlashIndex->cache_bfs_levels(num_nodes_to_cache, node_list);
+-    // if (num_nodes_to_cache > 0)
+-    //     _pFlashIndex->generate_cache_list_from_sample_queries(warmup_query_file, 15, 6, num_nodes_to_cache,
+-    //     num_threads, node_list);
++    if (num_nodes_to_cache != 0) throw std::runtime_error("Pilot requires zero node cache");
+     _pFlashIndex->load_cache_list(node_list);
+     node_list.clear();
+     node_list.shrink_to_fit();
+@@ -135,7 +138,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+     uint64_t warmup_num = 0, warmup_dim = 0, warmup_aligned_dim = 0;
+     T *warmup = nullptr;
+ 
+-    if (WARMUP)
++    if (false)
+     {
+         if (file_exists(warmup_query_file))
+         {
+@@ -222,11 +225,30 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+         auto stats = new diskann::QueryStats[query_num];
+ 
+         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+-        auto s = std::chrono::high_resolution_clock::now();
++        std::vector<uint64_t> query_start_ns(query_num), query_end_ns(query_num);
++        batchmetrics::init(query_num);
++    diskann::RetryLimit::instance();
++    diskann::RetrySlotTrace::instance();
++    baseline::Profiler::instance();
++        diskann::DiskANNConflictPilot::instance();
++        const size_t warm_count=std::min<size_t>(10,query_num);
++        std::vector<uint64_t> warm_ids(warm_count * recall_at);
++        std::vector<float> warm_dists(warm_count * recall_at);
++        for(size_t i=0;i<warm_count;++i)
++          _pFlashIndex->cached_beam_search(query+i*query_aligned_dim,recall_at,L,
++              warm_ids.data()+i*recall_at,warm_dists.data()+i*recall_at,
++              optimized_beamwidth,use_reorder_data,nullptr);
++        setenv("DISKANN_PILOT_WARMUP","0",1);
++        diskann::RetryProbeTrace::instance();
++    batchmetrics::measurement_gate();
++        auto s = std::chrono::steady_clock::now();
+ 
+ #pragma omp parallel for schedule(dynamic, 1)
+         for (int64_t i = 0; i < (int64_t)query_num; i++)
+         {
++            baseline::query_id = i;
++            batchmetrics::begin(i);
++          query_start_ns[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+             if (!filtered_search)
+             {
+                 _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
+@@ -250,10 +272,24 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
+                     query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
+                     use_reorder_data, stats + i);
+             }
++            query_end_ns[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++          batchmetrics::end();
++            baseline::query_id = UINT64_MAX;
+         }
+-        auto e = std::chrono::high_resolution_clock::now();
++        auto e = std::chrono::steady_clock::now();
+         std::chrono::duration<double> diff = e - s;
++    batchmetrics::dump();
+         double qps = (1.0 * query_num) / (1.0 * diff.count());
++        std::cout << std::setprecision(17) << "RUN_METRICS QUERIES=" << query_num << " MEASURE_SECONDS=" << diff.count() << " QPS=" << qps << std::endl;
++        if (const char* path = std::getenv("DISKANN_QUERY_STATS_CSV")) {
++            std::ofstream csv(path);
++            if (!csv) throw std::runtime_error("Cannot open query metrics");
++            csv << "query_id,status,query_start_ns,query_end_ns,latency_us,internal_total_us,logical_requests,node_cache_hits,node_cache_misses,io_us,n_hops,retry_count,conflict_slot_count,replacement_count,fallback_count,max_slot_retry_observed,retry_limit_stop_count,candidate_exhausted_count,zero_probe_fallback_count\n";
++            csv << std::setprecision(17);
++            for (size_t q=0;q<query_num;++q)
++                csv << q << ",completed," << query_start_ns[q] << ',' << query_end_ns[q] << ',' << (query_end_ns[q]-query_start_ns[q])/1000.0 << ',' << stats[q].total_us << ',' << stats[q].n_ios << ',' << stats[q].n_cache_hits << ',' << stats[q].n_ios << ',' << stats[q].io_us << ',' << stats[q].n_hops << ',' << stats[q].retry_count << ',' << stats[q].conflict_slot_count << ',' << stats[q].replacement_count << ',' << stats[q].fallback_count << ',' << stats[q].max_slot_retry_observed << ',' << stats[q].retry_limit_stop_count << ',' << stats[q].candidate_exhausted_count << ',' << stats[q].zero_probe_fallback_count << '\n';
++            if (!csv) throw std::runtime_error("Query metrics write failed");
++        }
+ 
+         diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(), query_result_ids[test_id].data(),
+                                                    query_num, recall_at);
+diff --git a/include/baseline_profiler.h b/include/baseline_profiler.h
+new file mode 100644
+index 0000000..d4634b1
+--- /dev/null
++++ b/include/baseline_profiler.h
+@@ -0,0 +1,38 @@
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <mutex>
++#include <stdexcept>
++#include <vector>
++namespace baseline {
++inline thread_local uint64_t query_id = UINT64_MAX;
++class Profiler {
++    std::ofstream out;
++    std::mutex mutex;
++public:
++    Profiler() {
++        const char* path = std::getenv("PAGE_BATCH_PROFILE");
++        if (!path || !*path) return;
++        out.open(path, std::ios::binary);
++        if (!out) throw std::runtime_error("Cannot open batch profile");
++        const char magic[8]={'P','A','G','E','B','T','2','\0'};
++        const uint32_t version=2, sector=4096;
++        const uint64_t reserved=0;
++        out.write(magic,8); write(version); write(sector); write(reserved);
++    }
++    template<class T> void write(const T& value) {out.write(reinterpret_cast<const char*>(&value),sizeof(value));}
++    template<class Reads> void record(uint32_t round, uint32_t width, uint32_t candidates, const Reads& reads) {
++        if (!out.is_open() || query_id==UINT64_MAX || reads.empty()) return;
++        std::lock_guard<std::mutex> lock(mutex);
++        uint32_t count=reads.size();
++        write(query_id); write(round); write(width); write(candidates); write(count);
++        for (const auto& r: reads) {
++            if (r.offset % 4096 || r.len != 4096) throw std::runtime_error("Unexpected read geometry");
++            uint32_t page=r.offset / 4096; write(page);
++        }
++        if (!out) throw std::runtime_error("Batch trace write failed");
++    }
++    static Profiler& instance() {static Profiler p; return p;}
++};
++}
+diff --git a/include/batch_metrics.h b/include/batch_metrics.h
+new file mode 100644
+index 0000000..9237aa1
+--- /dev/null
++++ b/include/batch_metrics.h
+@@ -0,0 +1,49 @@
++#pragma once
++#include <array>
++#include <chrono>
++#include <thread>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <stdexcept>
++#include <vector>
++namespace batchmetrics {
++struct Batch { uint64_t bytes=0; unsigned n=0; unsigned grouped_visits=0; std::array<uint64_t,8> retry{}; };
++inline std::vector<std::vector<Batch>> rows;
++inline thread_local int64_t query=-1;
++inline thread_local unsigned pending_grouped_visits=0;
++inline void record_grouped_visits(unsigned count) {
++ if(query<0)return;
++ if(!count || pending_grouped_visits) throw std::runtime_error("invalid grouped selector batch");
++ pending_grouped_visits=count;
++}
++inline thread_local std::array<uint64_t,8> pending{};
++inline thread_local std::array<bool,8> seen{};
++inline void init(size_t n) { rows.clear(); rows.resize(n); for(auto& r:rows) r.reserve(128); }
++inline void begin(size_t q) { if(q>=rows.size()) throw std::runtime_error("invalid metrics query"); query=q; pending_grouped_visits=0; pending.fill(0);seen.fill(false); }
++inline void end() { if(pending_grouped_visits)throw std::runtime_error("unfinished grouped selector batch"); for(auto x:seen) if(x) throw std::runtime_error("unfinished retry batch"); query=-1; }
++inline void slot(unsigned s,uint64_t probes) { if(query<0)return; if(s>=8 || seen[s])throw std::runtime_error("duplicate/invalid slot"); seen[s]=true;pending[s]=probes; }
++template<class Reads> inline void completed(const Reads& reads) {
++ if(query<0)return;
++ if(reads.empty() || reads.size()>8)throw std::runtime_error("invalid W8 read batch");
++ Batch b; b.n=reads.size(); b.retry=pending; b.grouped_visits=pending_grouped_visits;
++ for(const auto& r:reads){if(r.len!=4096 || r.offset%4096)throw std::runtime_error("unexpected read geometry");b.bytes+=r.len;}
++ for(size_t i=b.n;i<8;++i)if(seen[i])throw std::runtime_error("retry outside actual slots");
++ rows.at(query).push_back(b);pending_grouped_visits=0;pending.fill(0);seen.fill(false);
++}
++inline void measurement_gate() {
++ const char* path=std::getenv("CONFLICT_MEASURE_GATE");if(!path)throw std::runtime_error("missing measurement gate");
++ std::ofstream ready(std::string(path)+".ready");ready<<"warmup_complete";ready.close();
++ for(unsigned i=0;i<120000;++i){std::ifstream f(std::string(path)+".release");if(f.good())return;std::this_thread::sleep_for(std::chrono::milliseconds(10));}
++ throw std::runtime_error("measurement gate timeout");
++}
++inline void dump(){
++ const char* path=std::getenv("CONFLICT_BATCH_METRICS"); if(!path)throw std::runtime_error("missing batch metrics path");
++ std::ofstream out(path);if(!out)throw std::runtime_error("cannot open batch metrics");
++ out<<"query_id,batch_id,actual_slots,host_read_submitted,host_read_completed,host_read_bytes_completed,batch_retry_count,slot_retries,grouped_candidate_visits\n";
++ for(size_t q=0;q<rows.size();++q)for(size_t i=0;i<rows[q].size();++i){const auto& b=rows[q][i];uint64_t total=0;for(size_t s=0;s<b.n;++s)total+=b.retry[s];
++ out<<q<<','<<i<<','<<b.n<<','<<b.n<<','<<b.n<<','<<b.bytes<<','<<total<<',';
++ for(size_t s=0;s<b.n;++s){if(s)out<<';';out<<b.retry[s];}out<<','<<b.grouped_visits<<'\n';}
++ if(!out)throw std::runtime_error("batch metrics write failed");
++}
++}
+diff --git a/include/channel_avoidance.h b/include/channel_avoidance.h
+new file mode 100644
+index 0000000..0450c8a
+--- /dev/null
++++ b/include/channel_avoidance.h
+@@ -0,0 +1,91 @@
++#pragma once
++#include <algorithm>
++#include <array>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace diskann {
++using ChannelCounts = std::array<unsigned, 8>;
++using ChannelScore = std::pair<unsigned, uint64_t>;
++inline ChannelScore channel_score(const ChannelCounts &counts) {
++  ChannelScore score{};
++  for (unsigned n : counts) {
++    score.first = std::max(score.first, n);
++    score.second += uint64_t(n) * n;
++  }
++  return score;
++}
++inline bool channel_compatible(const ChannelCounts &mine,
++                               const ChannelCounts &prior) {
++  for (size_t c=0; c<8; ++c)
++    if (mine[c]>1 || (mine[c] && prior[c])) return false;
++  return true;
++}
++struct ChannelContext {
++  ChannelCounts other{};
++  ChannelScore before{};
++  ChannelScore after(const ChannelCounts &candidate) const {
++    ChannelCounts load=other;
++    for (size_t c=0; c<8; ++c) load[c]+=candidate[c];
++    return channel_score(load);
++  }
++  bool improves(const ChannelCounts &candidate) const {
++    return after(candidate)<before;
++  }
++};
++// Each 4 KiB index page has one authoritative physical page mapping.
++class ChannelAvoidance {
++ public:
++  static ChannelAvoidance &instance() { static ChannelAvoidance c; return c; }
++  const ChannelCounts &counts(unsigned page) const {
++    if (page+1>=pages_.size() || sizes_[page+1]!=1)
++      throw std::runtime_error("Missing authoritative channel mapping");
++    return pages_[page+1];
++  }
++  ChannelCounts aggregate(const std::vector<unsigned> &pages) const {
++    ChannelCounts load{};
++    for (unsigned page:pages) {
++      const auto &v=counts(page);
++      for (size_t c=0; c<8; ++c) load[c]+=v[c];
++    }
++    return load;
++  }
++  bool compatible(unsigned page,const std::vector<unsigned> &prior) const {
++    return channel_compatible(counts(page),aggregate(prior));
++  }
++  ChannelContext context(unsigned original,const std::vector<unsigned> &others) const {
++    ChannelContext result;
++    result.other=aggregate(others);
++    result.before=result.after(counts(original));
++    return result;
++  }
++ private:
++  std::vector<ChannelCounts> pages_;
++  std::vector<unsigned> sizes_;
++  ChannelAvoidance() {
++    const char *path=std::getenv("CHANNEL_AVOID_MAPPING");
++    if (!path) throw std::runtime_error("CHANNEL_AVOID_MAPPING required");
++    std::ifstream input(path);std::string line;
++    if (!input || !std::getline(input,line) || line!=
++        "file_page,request_byte_offset,lpn,ppa,channel,die,plane,block,page")
++      throw std::runtime_error("Invalid channel mapping header");
++    while (std::getline(input,line)) {
++      std::stringstream stream(line);std::string value;std::vector<uint64_t> row;
++      while (std::getline(stream,value,',')) row.push_back(std::stoull(value));
++      if (row.size()!=9 || row[4]>=8 || row[5]>=4 || row[6]>=4)
++        throw std::runtime_error("Invalid channel mapping row");
++      if (pages_.size()<=row[0]) { pages_.resize(row[0]+1);sizes_.resize(row[0]+1); }
++      ++pages_[row[0]][row[4]];++sizes_[row[0]];
++    }
++    if (pages_.size()<2) throw std::runtime_error("Empty channel mapping");
++    for (size_t i=1;i<sizes_.size();++i)
++      if (sizes_[i]!=1) throw std::runtime_error("Incomplete channel mapping");
++  }
++};
++} // namespace diskann
+diff --git a/include/controlled_cache.h b/include/controlled_cache.h
+new file mode 100644
+index 0000000..e9a902b
+--- /dev/null
++++ b/include/controlled_cache.h
+@@ -0,0 +1,24 @@
++
++#pragma once
++#include <cstdlib>
++#include <fstream>
++#include <stdexcept>
++#include <unordered_set>
++#include <vector>
++inline void controlled_cache_load(std::vector<uint32_t>& ids, size_t count) {
++  const char* path=std::getenv("CONTROLLED_CACHE_IDS_PATH");
++  if (!path) throw std::runtime_error("controlled cache ID path missing");
++  std::ifstream in(path); uint32_t id;
++  if (!in) throw std::runtime_error("controlled cache ID file missing");
++  ids.clear(); while (in >> id) ids.push_back(id);
++  std::unordered_set<uint32_t> unique(ids.begin(),ids.end());
++  if (!in.eof() || ids.size()!=count || unique.size()!=count)
++    throw std::runtime_error("invalid controlled cache ID set");
++  for(auto node:ids) if(node>=100000) throw std::runtime_error("cache ID out of range");
++}
++inline void controlled_cache_save(const std::vector<uint32_t>& ids) {
++  const char* path=std::getenv("CONTROLLED_CACHE_LOADED_PATH");
++  if (!path) throw std::runtime_error("loaded cache output path missing");
++  std::ofstream out(path); for(auto id:ids) out<<id<<'\n';
++  if(!out) throw std::runtime_error("loaded cache output failed");
++}
+diff --git a/include/diskann_conflict_pilot.h b/include/diskann_conflict_pilot.h
+new file mode 100644
+index 0000000..ba3d20b
+--- /dev/null
++++ b/include/diskann_conflict_pilot.h
+@@ -0,0 +1,98 @@
++#pragma once
++#include "channel_avoidance.h"
++// Standalone pilot instrumentation: no file or physical mapping is inferred from node IDs.
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <limits>
++#include <set>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <vector>
++
++namespace diskann {
++struct PilotPhysicalPage {
++  uint64_t lpn, ppa;
++  unsigned channel, die, plane;
++};
++class DiskANNConflictPilot {
++ public:
++  static DiskANNConflictPilot& instance() { static DiskANNConflictPilot p; return p; }
++  bool avoid() const { return avoid_; }
++  bool warmup() const {
++    const char* p = std::getenv("DISKANN_PILOT_WARMUP");
++    return p && std::string(p) == "1";
++  }
++  const std::vector<PilotPhysicalPage>& footprint(unsigned page) const {
++    if (page + 1 >= mapping_.size() || mapping_[page + 1].empty())
++      throw std::runtime_error("Missing authoritative physical mapping for page");
++    return mapping_[page + 1];
++  }
++  bool compatible(unsigned page, const std::vector<unsigned>& other_pages) const {
++    return ChannelAvoidance::instance().compatible(page,other_pages);
++  }
++
++  void decision(uint64_t q, unsigned batch, unsigned slot, unsigned original_node,
++      unsigned original_page, int64_t replacement_node, int64_t replacement_page,
++      unsigned pool, const char* reason, const std::vector<unsigned>& others) {
++    if (warmup() || !decisions_.is_open()) return;
++    decisions_ << q << ',' << batch << ',' << slot << ',' << original_node << ','
++      << original_page << ',' << replacement_node << ',' << replacement_page << ','
++      << pool << ',' << reason << ',';
++    for (size_t i=0;i<others.size();++i) decisions_ << (i?";":"") << others[i];
++    decisions_ << '\n';
++    if (!decisions_) throw std::runtime_error("Decision trace write failed");
++  }
++  void completed(uint64_t q, unsigned batch, unsigned width,
++      const std::vector<unsigned>& nodes, const std::vector<unsigned>& pages) {
++    if (warmup() || !trace_.is_open()) return;
++    for (size_t i=0;i<nodes.size();++i) {
++      unsigned physical_index=0;
++      for (const auto& r : footprint(pages[i])) {
++        trace_ << q << ',' << batch << ',' << width << ',' << nodes.size() << ','
++          << i << ',' << nodes[i] << ',' << pages[i] << ',' << physical_index++ << ','
++          << r.lpn << ',' << r.ppa << ',' << r.channel << ',' << r.die << ','
++          << r.plane << ",1,1\n";
++      }
++    }
++    if (!trace_) throw std::runtime_error("Physical trace write failed");
++  }
++ private:
++  bool avoid_ = false;
++  std::vector<std::vector<PilotPhysicalPage>> mapping_;
++  std::ofstream trace_, decisions_;
++  DiskANNConflictPilot() {
++    const char* mode=std::getenv("DISKANN_PILOT_AVOID");
++    avoid_=mode && std::string(mode)=="1";
++    const char* path=std::getenv("DISKANN_PILOT_MAPPING");
++    if (!path) throw std::runtime_error("DISKANN_PILOT_MAPPING is required");
++    std::ifstream input(path); std::string line;
++    if (!input || !std::getline(input,line) || line !=
++        "file_page,request_byte_offset,lpn,ppa,channel,die,plane,block,page")
++      throw std::runtime_error("Invalid authoritative mapping CSV header");
++    while (std::getline(input,line)) {
++      std::stringstream row(line); std::vector<uint64_t> v; std::string token;
++      while(std::getline(row,token,',')) v.push_back(std::stoull(token));
++      if(v.size()!=9 || v[4]>=8 || v[5]>=4 || v[6]>=4)
++        throw std::runtime_error("Invalid mapping CSV row");
++      if(mapping_.size()<=v[0]) mapping_.resize(v[0]+1);
++      mapping_[v[0]].push_back({v[2],v[3],unsigned(v[4]),unsigned(v[5]),unsigned(v[6])});
++    }
++    if(mapping_.size()<2) throw std::runtime_error("Empty physical mapping");
++    const char* trace=std::getenv("DISKANN_PILOT_TRACE");
++    if(trace && *trace) {
++      trace_.open(trace);
++      trace_ << "query_id,batch_id,requested_width,logical_request_count,logical_request_index,node_id,page_id,physical_request_index,lpn,ppa,channel,die,plane,valid,authoritative\n";
++      if(!trace_) throw std::runtime_error("Cannot create physical trace");
++    }
++    const char* decisions=std::getenv("DISKANN_PILOT_DECISIONS");
++    if(decisions && *decisions) {
++      decisions_.open(decisions);
++      decisions_ << "query_id,batch_id,slot,original_node,original_page,replacement_node,replacement_page,candidate_pool_pages,reason,other_selected_pages\n";
++      if(!decisions_) throw std::runtime_error("Cannot create decisions trace");
++    }
++  }
++};
++} // namespace diskann
+diff --git a/include/neighbor.h b/include/neighbor.h
+index d7c0c25..aea2de0 100644
+--- a/include/neighbor.h
++++ b/include/neighbor.h
+@@ -104,6 +104,13 @@ class NeighborPriorityQueue
+         return _data[pre];
+     }
+ 
++    // Pilot-only explicit expansion preserves the queue cursor invariant.
++    void pilot_mark_expanded(size_t position)
++    {
++        _data[position].expanded = true;
++        while (_cur < _size && _data[_cur].expanded) ++_cur;
++    }
++
+     bool has_unexpanded_node() const
+     {
+         return _cur < _size;
+diff --git a/include/percentile_stats.h b/include/percentile_stats.h
+index 7932575..b8e9157 100644
+--- a/include/percentile_stats.h
++++ b/include/percentile_stats.h
+@@ -33,6 +33,14 @@ struct QueryStats
+     unsigned n_cmps = 0;       // # cmps
+     unsigned n_cache_hits = 0; // # cache_hits
+     unsigned n_hops = 0;       // # search hops
++    uint64_t retry_count = 0;
++    uint64_t conflict_slot_count = 0;
++    uint64_t replacement_count = 0;
++    uint64_t fallback_count = 0;
++    uint64_t max_slot_retry_observed = 0;
++    uint64_t retry_limit_stop_count = 0;
++    uint64_t candidate_exhausted_count = 0;
++    uint64_t zero_probe_fallback_count = 0;
+ };
+ 
+ template <typename T>
+diff --git a/include/retry_limit.h b/include/retry_limit.h
+new file mode 100644
+index 0000000..9213412
+--- /dev/null
++++ b/include/retry_limit.h
+@@ -0,0 +1,102 @@
++#pragma once
++#include "batch_metrics.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++namespace diskann {
++// Parse once before warmup. A zero limit is deliberately not accepted.
++class RetryLimit {
++ public:
++  static const RetryLimit& instance() { static RetryLimit v; return v; }
++  bool allows(uint64_t probes) const { return limit_ < 0 || probes < uint64_t(limit_); }
++  int limit() const { return limit_; }
++  const std::string& state() const { return state_; }
++  void verify_avoid(bool actual) const {
++    if (actual != (state_ != "not_applicable"))
++      throw std::runtime_error("Actual algorithm avoid switch disagrees with retry config");
++  }
++ private:
++  int limit_ = -1;
++  std::string state_;
++  RetryLimit() {
++    const char* value = std::getenv("CONFLICT_RETRY_MAX");
++    if (!value) throw std::runtime_error("CONFLICT_RETRY_MAX must be explicit");
++    state_ = value;
++    if (state_ == "1" || state_ == "2" || state_ == "3") limit_ = state_[0] - '0';
++    else if (state_ != "unlimited" && state_ != "not_applicable")
++      throw std::runtime_error("Invalid CONFLICT_RETRY_MAX (expected 1/2/3/unlimited/not_applicable)");
++    const char* enabled = std::getenv("CONFLICT_AVOID_ENABLED");
++    if (!enabled || (std::string(enabled) != "0" && std::string(enabled) != "1"))
++      throw std::runtime_error("CONFLICT_AVOID_ENABLED must be 0 or 1");
++    if ((std::string(enabled) == "0") != (state_ == "not_applicable"))
++      throw std::runtime_error("Avoid enabled/limit state mismatch");
++    std::cout << "RETRY_CONFIG AVOID=" << enabled << " RETRY_MAX=" << state_
++              << " SCOPE=per_conflicting_slot_per_batch" << std::endl;
++  }
++};
++
++class RetrySlotTrace {
++ public:
++  static RetrySlotTrace& instance() { static RetrySlotTrace v; return v; }
++  void record(uint64_t q, unsigned batch, unsigned slot, unsigned original_node,
++              unsigned original_page, unsigned final_node, unsigned final_page,
++              uint64_t probes, bool replaced, bool blocked) {
++    if (q == std::numeric_limits<uint64_t>::max() || !out_.is_open()) return;
++    const auto& cap = RetryLimit::instance();
++    out_ << q << ',' << batch << ',' << slot << ',' << original_node << ','
++         << original_page << ',' << final_node << ',' << final_page << ',' << probes
++         << ',' << cap.state() << ',' << (replaced ? "replaced" : "fallback")
++         << ',' << int(cap.limit() > 0 && probes == uint64_t(cap.limit()))
++         << ',' << int(!replaced && !blocked) << ','
++         << (replaced ? "replaced" : blocked ? "retry_limit" : "candidate_exhausted") << '\n';
++    if (!out_) throw std::runtime_error("Retry slot trace write failed");
++  }
++ private:
++  std::ofstream out_;
++  RetrySlotTrace() {
++    const char* path = std::getenv("CONFLICT_RETRY_SLOTS");
++    if (path && *path) {
++      out_.open(path);
++      out_ << "query_id,batch_id,slot,original_node,original_page,final_node,final_page,slot_retry_count,retry_max,outcome,budget_reached,candidate_loop_exhausted,stop_reason\n";
++      if (!out_) throw std::runtime_error("Cannot create retry slot trace");
++    }
++  }
++};
++
++// Construct exactly once for each conflicting slot. Call take() only after
++// skipping already selected candidates and before evaluating compatibility.
++class SlotRetryBudget {
++ public:
++  bool take() {
++    if (!RetryLimit::instance().allows(probes_)) { blocked_ = true; return false; }
++    ++probes_;
++    return true;
++  }
++  uint64_t probes() const { return probes_; }
++  template<class Stats>
++  void finish(Stats* stats, uint64_t q, unsigned batch, unsigned slot,
++              unsigned old_node, unsigned old_page, unsigned node, unsigned page,
++              bool replaced) const {
++    if (stats) {
++      stats->max_slot_retry_observed = std::max(stats->max_slot_retry_observed, probes_);
++      if (!replaced) {
++        if (blocked_) ++stats->retry_limit_stop_count;
++        else ++stats->candidate_exhausted_count;
++        if (!probes_) ++stats->zero_probe_fallback_count;
++      }
++    }
++    batchmetrics::slot(slot, probes_);
++    RetrySlotTrace::instance().record(stats ? q : std::numeric_limits<uint64_t>::max(),
++       batch, slot, old_node, old_page, node, page, probes_, replaced, blocked_);
++  }
++ private:
++  uint64_t probes_ = 0;
++  bool blocked_ = false;
++};
++} // namespace diskann
+diff --git a/include/retry_probe_trace.h b/include/retry_probe_trace.h
+new file mode 100644
+index 0000000..afa129f
+--- /dev/null
++++ b/include/retry_probe_trace.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include "channel_avoidance.h"
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++namespace diskann {
++// Only enabled in diagnostic runs. No file work in performance runs.
++class RetryProbeTrace {
++ public:
++  static RetryProbeTrace& instance() { static RetryProbeTrace t; return t; }
++  bool enabled() const { return out_.is_open(); }
++  void record(uint64_t q,unsigned batch,unsigned slot,unsigned page,bool ok,
++              const std::vector<unsigned>& others, unsigned node = UINT32_MAX, uint64_t probe_index = 0, unsigned original_page = UINT32_MAX) {
++    if(q==std::numeric_limits<uint64_t>::max() || !out_.is_open()) return;
++    out_ << q << ',' << batch << ',' << slot << ',' << page << ',' << int(ok) << ',';
++    for(size_t i=0;i<others.size();++i) out_ << (i?";":"") << others[i];
++    auto &ca=ChannelAvoidance::instance();auto ctx=ca.context(original_page,others);
++    const auto after=ctx.after(ca.counts(page));
++    out_ << ',' << node << ',' << probe_index << ',' << original_page << ','
++         << ctx.before.first << ',' << ctx.before.second << ',' << after.first << ',' << after.second << '\n';
++    if(!out_) throw std::runtime_error("Retry trace write failed");
++  }
++ private:
++  std::ofstream out_;
++  RetryProbeTrace() {
++    const char* p=std::getenv("CONFLICT_RETRY_TRACE");
++    if(p && *p) {
++      out_.open(p);
++      out_ << "query_id,batch_id,slot,candidate_page,compatible,other_selected_pages,candidate_node,probe_index,original_page,before_peak,before_square_sum,after_peak,after_square_sum\n";
++      if(!out_) throw std::runtime_error("Cannot create retry trace");
++    }
++  }
++};
++}
+diff --git a/include/topology_selection.h b/include/topology_selection.h
+new file mode 100644
+index 0000000..8bb41db
+--- /dev/null
++++ b/include/topology_selection.h
+@@ -0,0 +1,118 @@
++#pragma once
++
++#include "batch_metrics.h"
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <stdexcept>
++#include <vector>
++
++namespace diskann {
++inline unsigned read_topology_candidate_limit()
++{
++    const char* scope = std::getenv("CONFLICT_CANDIDATE_SCOPE");
++    if (!scope) throw std::runtime_error("Missing CONFLICT_CANDIDATE_SCOPE");
++    if (std::strcmp(scope, "20") == 0) return 20;
++    if (std::strcmp(scope, "30") == 0) return 30;
++    if (std::strcmp(scope, "40") == 0) return 40;
++    if (std::strcmp(scope, "50") == 0) return 50;
++    if (std::strcmp(scope, "100") == 0) return 100;
++    if (std::strcmp(scope, "150") == 0) return 150;
++    throw std::runtime_error("Invalid CONFLICT_CANDIDATE_SCOPE");
++}
++inline const unsigned topology_candidate_limit = read_topology_candidate_limit();
++
++struct CandidateLocation {
++    unsigned channel;
++    unsigned die;
++    unsigned plane;
++};
++
++struct TopologySelection {
++    std::vector<unsigned> ranks;
++    std::array<unsigned, 4> slots_by_stage{};
++};
++
++inline TopologySelection select_topology_batch(const std::vector<CandidateLocation>& candidates,
++                                               unsigned width, bool multilevel)
++{
++    TopologySelection result;
++    result.ranks.reserve(width);
++    std::vector<bool> selected(candidates.size());
++    std::array<bool, 8> channels{};
++    std::array<bool, 32> dies{};
++    std::array<bool, 128> planes{};
++    for (unsigned stage = 0; stage < 4 && result.ranks.size() < width; ++stage)
++    {
++        if (!multilevel && (stage == 1 || stage == 2))
++            continue;
++        for (unsigned rank = 0; rank < candidates.size() && result.ranks.size() < width; ++rank)
++        {
++            const auto& loc = candidates[rank];
++            const unsigned die = 4 * loc.channel + loc.die;
++            const unsigned plane = 4 * die + loc.plane;
++            if (selected[rank] || (stage == 0 && channels[loc.channel]) ||
++                (stage == 1 && dies[die]) || (stage == 2 && planes[plane]))
++                continue;
++            selected[rank] = true;
++            channels[loc.channel] = dies[die] = planes[plane] = true;
++            ++result.slots_by_stage[stage];
++            result.ranks.push_back(rank);
++        }
++    }
++    // Submit the chosen nodes in the original ANN rank order in both controls.
++    std::sort(result.ranks.begin(), result.ranks.end());
++    return result;
++}
++// The first occurrence of a channel is also the first for its die.
++inline TopologySelection select_grouped_topology_batch(const std::vector<CandidateLocation>& candidates,
++                                                       unsigned width)
++{
++    TopologySelection result;
++    if (!width)
++        return result;
++    result.ranks.reserve(width);
++    std::uint32_t channels = 0;
++    std::uint32_t dies = 0;
++    std::array<std::array<unsigned, 150>, 4> buckets;
++    std::array<unsigned, 4> sizes{};
++
++    unsigned visited = 0;
++    for (unsigned rank = 0; rank < candidates.size(); ++rank)
++    {
++        ++visited;
++        const auto& loc = candidates[rank];
++        const unsigned die = 4 * loc.channel + loc.die;
++        const auto channel_bit = std::uint32_t{1} << loc.channel;
++        const auto die_bit = std::uint32_t{1} << die;
++
++        unsigned stage;
++        if (!(channels & channel_bit))
++            stage = 0;
++        else if (!(dies & die_bit))
++            stage = 1;
++        else
++            stage = 3;
++
++        channels |= channel_bit;
++        dies |= die_bit;
++        if (sizes[stage] < width)
++            buckets[stage][sizes[stage]++] = rank;
++        if (sizes[0] == width)
++            break;
++    }
++
++    for (unsigned stage = 0; stage < sizes.size() && result.ranks.size() < width; ++stage)
++    {
++        const unsigned count = std::min<unsigned>(sizes[stage], width - result.ranks.size());
++        result.slots_by_stage[stage] = count;
++        result.ranks.insert(result.ranks.end(), buckets[stage].begin(), buckets[stage].begin() + count);
++    }
++    batchmetrics::record_grouped_visits(visited);
++    std::sort(result.ranks.begin(), result.ranks.end());
++    return result;
++}
++} // namespace diskann
+diff --git a/src/linux_aligned_file_reader.cpp b/src/linux_aligned_file_reader.cpp
+index 067e364..a4b24f4 100644
+--- a/src/linux_aligned_file_reader.cpp
++++ b/src/linux_aligned_file_reader.cpp
+@@ -76,6 +76,13 @@ void execute_io(io_context_t ctx, int fd, std::vector<AlignedRead> &read_reqs, u
+                 }
+                 else
+                 {
++                    for (const auto& event : evts) {
++                        auto request = reinterpret_cast<const iocb_t*>(event.obj);
++                        if (event.res != request->u.c.nbytes || event.res2 != 0) {
++                            std::cerr << "Incomplete AIO read: " << event.res << std::endl;
++                            exit(2);
++                        }
++                    }
+                     break;
+                 }
+             }
+diff --git a/src/pq_flash_index.cpp b/src/pq_flash_index.cpp
+index 9580537..3da90ca 100644
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -1,3 +1,7 @@
++#include "retry_limit.h"
++#include "retry_probe_trace.h"
++#include "topology_selection.h"
++#include <chrono>
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT license.
+ 
+@@ -7,6 +11,8 @@
+ #include "pq.h"
+ #include "pq_scratch.h"
+ #include "pq_flash_index.h"
++#include "baseline_profiler.h"
++#include "diskann_conflict_pilot.h"
+ #include "cosine_similarity.h"
+ 
+ #ifdef _WINDOWS
+@@ -1414,6 +1420,47 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+     std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
+     cached_nhoods.reserve(2 * beam_width);
+ 
++    auto& pilot = DiskANNConflictPilot::instance();
++    diskann::RetryLimit::instance().verify_avoid(pilot.avoid());
++    enum class TopologyMode { disabled, channel, multilevel, grouped };
++    static const auto topology_mode = [] {
++        const char* mode = std::getenv("CONFLICT_TOPOLOGY_MODE");
++        if (!mode) return TopologyMode::disabled;
++        const std::string value(mode);
++        if (value == "channel_top50") return TopologyMode::channel;
++        if (value == "multilevel_top50") return TopologyMode::multilevel;
++        if (value == "grouped_top50") return TopologyMode::grouped;
++        throw std::runtime_error("Unknown topology selection mode");
++    }();
++    static std::ofstream topology_log = [] {
++        std::ofstream out;
++        const char* path = std::getenv("CONFLICT_TOPOLOGY_TRACE");
++        if (path) {
++            out.open(path);
++            if (!out) throw std::runtime_error("Cannot open topology selection trace");
++            out << "query_id,batch_id,candidate_nodes,selected_ranks,channel,die,plane,fallback\n";
++        }
++        return out;
++    }();
++    struct SelectorTimer {
++        using Clock = std::chrono::steady_clock;
++        std::ofstream output;
++        std::uint64_t calls = 0;
++        std::uint64_t elapsed_ns = 0;
++
++        SelectorTimer() {
++            if (const char* path = std::getenv("CONFLICT_SELECTOR_TIMING")) {
++                output.open(path);
++                if (!output) throw std::runtime_error("Cannot open selector timing output");
++            }
++        }
++        ~SelectorTimer() {
++            if (output.is_open())
++                output << "batches,total_ns\n" << calls << ',' << elapsed_ns << '\n';
++        }
++    };
++    static SelectorTimer selector_timer;
++    uint32_t pilot_batch_id=0;
+     while (retset.has_unexpanded_node() && num_ios < io_limit)
+     {
+         // clear iteration state
+@@ -1424,6 +1471,7 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+         sector_scratch_idx = 0;
+         // find new beam
+         uint32_t num_seen = 0;
++        if (!pilot.avoid()) {
+         while (retset.has_unexpanded_node() && frontier.size() < beam_width && num_seen < beam_width)
+         {
+             auto nbr = retset.closest_unexpanded();
+@@ -1447,6 +1495,105 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+             }
+         }
+ 
++        } else if (topology_mode != TopologyMode::disabled) {
++            if (!_nhood_cache.empty() || this->_count_visited_nodes || num_sectors_per_node != 1)
++                throw std::runtime_error("Topology pilot requires no cache, no visit counting, and one sector per request");
++
++            std::vector<unsigned> positions;
++            std::vector<CandidateLocation> locations;
++            positions.reserve(topology_candidate_limit);
++            locations.reserve(topology_candidate_limit);
++            for (unsigned pos = 0; pos < retset.size() && positions.size() < topology_candidate_limit; ++pos) {
++                if (retset[pos].expanded)
++                    continue;
++                const auto page = unsigned(get_node_sector(retset[pos].id) - 1);
++                const auto& physical = pilot.footprint(page);
++                if (physical.size() != 1)
++                    throw std::runtime_error("Topology pilot requires one authoritative physical page per candidate");
++                positions.push_back(pos);
++                locations.push_back({physical[0].channel, physical[0].die, physical[0].plane});
++            }
++
++            const unsigned width = std::min<size_t>(beam_width, positions.size());
++            const bool record_time = baseline::query_id != UINT64_MAX && selector_timer.output.is_open();
++            const auto started = record_time ? SelectorTimer::Clock::now() : std::chrono::steady_clock::time_point{};
++            const auto selection = topology_mode == TopologyMode::grouped
++                ? select_grouped_topology_batch(locations, width)
++                : select_topology_batch(locations, width, topology_mode == TopologyMode::multilevel);
++            if (record_time) {
++                selector_timer.elapsed_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
++                    SelectorTimer::Clock::now() - started).count();
++                ++selector_timer.calls;
++            }
++            if (baseline::query_id != UINT64_MAX && topology_log.is_open()) {
++                topology_log << baseline::query_id << ',' << pilot_batch_id << ',';
++                for (unsigned rank = 0; rank < positions.size(); ++rank)
++                    topology_log << (rank ? ";" : "") << retset[positions[rank]].id;
++                topology_log << ',';
++                for (unsigned i = 0; i < selection.ranks.size(); ++i)
++                    topology_log << (i ? ";" : "") << selection.ranks[i];
++                for (unsigned count : selection.slots_by_stage)
++                    topology_log << ',' << count;
++                topology_log << '\n';
++                if (!topology_log)
++                    throw std::runtime_error("Cannot write topology selection trace");
++            }
++            for (unsigned rank : selection.ranks) {
++                const unsigned pos = positions[rank];
++                frontier.push_back(retset[pos].id);
++                retset.pilot_mark_expanded(pos);
++                ++num_seen;
++            }
++        } else {
++            if (!_nhood_cache.empty() || this->_count_visited_nodes)
++                throw std::runtime_error("Pilot requires zero node cache and disabled visit counting");
++            std::vector<unsigned> positions;
++            for (unsigned pos=0;pos<retset.size();++pos)
++                if (!retset[pos].expanded) positions.push_back(pos);
++            const unsigned width=std::min<size_t>(beam_width,positions.size());
++            std::vector<unsigned> chosen(positions.begin(),positions.begin()+width);
++            auto page_at = [&](unsigned pos) { return unsigned(get_node_sector(retset[pos].id)-1); };
++            for (unsigned slot=0;slot<width;++slot) {
++                std::vector<unsigned> earlier;
++                for(unsigned j=0;j<slot;++j) earlier.push_back(page_at(chosen[j]));
++                const unsigned original_node=retset[chosen[slot]].id;
++                const unsigned original_page=page_at(chosen[slot]);
++                if (pilot.compatible(original_page,earlier)) continue;
++                std::vector<unsigned> others;
++                for(unsigned j=0;j<width;++j) if(j!=slot) others.push_back(page_at(chosen[j]));
++                if(stats) ++stats->conflict_slot_count;
++                bool replaced=false;
++                auto &channel_mapping = diskann::ChannelAvoidance::instance();
++                const auto occupied_channels = channel_mapping.aggregate(others);
++                diskann::SlotRetryBudget retry_budget;
++                for(unsigned candidate=width;candidate<positions.size();++candidate) {
++                    unsigned pos=positions[candidate];
++                    if(std::find(chosen.begin(),chosen.end(),pos)!=chosen.end()) continue;
++                    if(!retry_budget.take()) break;
++                    unsigned node=retset[pos].id, page=page_at(pos);
++                    if(stats) ++stats->retry_count;
++                    const bool retry_ok =
++                        diskann::channel_compatible(channel_mapping.counts(page), occupied_channels);
++                    if(stats) diskann::RetryProbeTrace::instance().record(baseline::query_id,pilot_batch_id,slot,page,retry_ok,others,node,retry_budget.probes(),original_page);
++                    if(!retry_ok) continue;
++                    if(stats) ++stats->replacement_count;
++                    chosen[slot]=pos;
++                    pilot.decision(baseline::query_id,pilot_batch_id,slot,original_node,
++                        original_page,node,page,positions.size(),"replaced",others);
++                    replaced=true; break;
++                }
++                if(!replaced && stats) ++stats->fallback_count;
++                if(!replaced) pilot.decision(baseline::query_id,pilot_batch_id,slot,
++                    original_node,original_page,-1,-1,positions.size(),"no_compatible_candidate",others);
++                retry_budget.finish(stats,baseline::query_id,pilot_batch_id,slot,original_node,original_page,retset[chosen[slot]].id,page_at(chosen[slot]),replaced);
++            }
++            for(unsigned pos:chosen) {
++                frontier.push_back(retset[pos].id);
++                retset.pilot_mark_expanded(pos);
++                ++num_seen;
++            }
++        }
++
+         // read nhoods of frontier ids
+         if (!frontier.empty())
+         {
+@@ -1475,6 +1622,11 @@ void PQFlashIndex<T, LabelT>::cached_beam_search(const T *query1, const uint64_t
+                          true); // asynhronous reader for Bing.
+ #else
+             reader->read(frontier_read_reqs, ctx); // synchronous IO linux
++            batchmetrics::completed(frontier_read_reqs);
++            baseline::Profiler::instance().record(stats ? stats->n_hops - 1 : 0, beam_width, num_seen, frontier_read_reqs);
++            std::vector<unsigned> completed_pages;
++            for(unsigned node:frontier) completed_pages.push_back(unsigned(get_node_sector(node)-1));
++            pilot.completed(baseline::query_id,pilot_batch_id++,beam_width,frontier,completed_pages);
+ #endif
+             if (stats != nullptr)
+             {

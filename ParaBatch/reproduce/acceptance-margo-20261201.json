@@ -1,0 +1,107 @@
+{
+  "acceptance": {
+    "status": "PASS",
+    "algorithm": "MARGO",
+    "mapping_stable": true,
+    "dedicated_vm_stopped": true,
+    "results": {
+      "baseline": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 415,
+        "slots": 3110,
+        "slot_tries": 3110,
+        "nand_pages": 3110,
+        "candidate_scope": null
+      },
+      "channel": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 422,
+        "slots": 3151,
+        "slot_tries": 19325,
+        "nand_pages": 3151,
+        "candidate_scope": null
+      },
+      "die": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 415,
+        "slots": 3119,
+        "slot_tries": 3552,
+        "nand_pages": 3119,
+        "candidate_scope": null
+      },
+      "grouped": {
+        "status": "PASS",
+        "queries": 20,
+        "batches": 418,
+        "slots": 3136,
+        "slot_tries": 6995,
+        "nand_pages": 3136,
+        "candidate_scope": 20
+      }
+    }
+  },
+  "build_inputs": {
+    "algorithm": "MARGO",
+    "upstream_commit": "7e24023b950c1a31d993476a40f444dd69617ba7",
+    "upstream_archive_sha256": "f9e545a2a25dc0b856d02d990397e9ace319a7a484d5f72c2f4690c3f95413bd",
+    "patches": {
+      "multilevel.patch": "29af5abd4e660b979695a9f227c8fc91ee5c2173bde7cd858483ced77fb37b7d",
+      "channel.patch": "4f487196debc197c0798fcadee268918d218aa79af62a31f1bc726ffd3e0f717",
+      "die.patch": "a80d8d0de7161507156ce606702c72e31028b3328d7f720279900c4f9eec4544",
+      "graph-partition.patch": "1f460aa76b363072088f5095e09f13597ea65ec1f6a40768137a4e6bdc2bf820"
+    },
+    "femu_sha256": "16dab9a904220374b75de85db3eeb56b03b8027d35eca920fb1733071a894f27",
+    "inputs": {
+      "sift100k_base.fbin": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+      "sift100k_query.fbin": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65",
+      "sift100k_gt100.bin": "ba2aeb5124ac48f3220f62879ddc2ce642a7149b31e6f685d1be410b07d37597"
+    },
+    "index": {
+      "_disk.index": "cb69270f250a6bad7c370862610ea254cdbea4e77ae94962cc41ff6baa248dc8",
+      "_mem.index": "289e51569fe48284b45b5446698ca6ac147aacde98e964d3033395e08c2330e0",
+      "_mem.index.data": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+      "_mem.index.weights": "7b9e434597859c9f83b7711a1f7c19cd95921e1c0f57eca933dfa25a12a9e2ec",
+      "_partition.bin": "d6853d4ca65fbc57bf6fcdeb6abd0d3f1c8c5f6a73372ffc54be1df4794189e2",
+      "_pq_compressed.bin": "9dad07c381262f4bfaab0b06779392bc078f627e7d4e84a1ae74d729ef2e366a",
+      "_pq_pivots.bin": "0f0de82d0ff25ad5ed8377e347b4f08c36c3cbb1cc0e8f59022de6048a6c4a1f",
+      "_sample_data.bin": "d959b5cfd640da489a246f4d515f9f3fab0807b8b85db0403f72cace39e5afc8",
+      "_sample_ids.bin": "5549bf28ee141e6ec2520c80a007a82083652f770b1270458fbcd0ab2605b925"
+    }
+  },
+  "builds": {
+    "channel": {
+      "binary_sha256": "aec104f63fe92ae76859c2c4cd5432f3b7a6fb92930cc02a00dd2a620a3b59c7",
+      "source_input_sha256": {
+        "paraann-clean-MARGO.tgz": "f9e545a2a25dc0b856d02d990397e9ace319a7a484d5f72c2f4690c3f95413bd",
+        "channel.patch": "4f487196debc197c0798fcadee268918d218aa79af62a31f1bc726ffd3e0f717",
+        "graph-partition.patch": "1f460aa76b363072088f5095e09f13597ea65ec1f6a40768137a4e6bdc2bf820"
+      }
+    },
+    "die": {
+      "binary_sha256": "83269c46f2080241329cae2190aac60cf9beed73edc680d79a60026c3ff5b069",
+      "source_input_sha256": {
+        "paraann-clean-MARGO.tgz": "f9e545a2a25dc0b856d02d990397e9ace319a7a484d5f72c2f4690c3f95413bd",
+        "die.patch": "a80d8d0de7161507156ce606702c72e31028b3328d7f720279900c4f9eec4544",
+        "graph-partition.patch": "1f460aa76b363072088f5095e09f13597ea65ec1f6a40768137a4e6bdc2bf820"
+      }
+    },
+    "grouped": {
+      "binary_sha256": "8d0434e0b9ba9089a6258d6b292f92e42b4abe09b67dd320322704c267a9523c",
+      "source_input_sha256": {
+        "paraann-clean-MARGO.tgz": "f9e545a2a25dc0b856d02d990397e9ace319a7a484d5f72c2f4690c3f95413bd",
+        "multilevel.patch": "29af5abd4e660b979695a9f227c8fc91ee5c2173bde7cd858483ced77fb37b7d",
+        "graph-partition.patch": "1f460aa76b363072088f5095e09f13597ea65ec1f6a40768137a4e6bdc2bf820"
+      }
+    }
+  },
+  "guest_toolchain": "cmake version 3.16.3\n\nCMake suite maintained and supported by Kitware (kitware.com/cmake).\nc++ (Ubuntu 9.4.0-1ubuntu1~20.04.2) 9.4.0\nCopyright (C) 2019 Free Software Foundation, Inc.\nThis is free software; see the source for copying conditions.  There is NO\nwarranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.\n\nPython 3.8.10\nnvme version 1.13.48.g33c6\nLinux 5.4.0-216-generic\n",
+  "mapping_sha256": "5b9ba77de25b9686f033e7c6ae3a203dd2ad1eff11975ac3de8053216dc06277",
+  "shutdown": {
+    "status": "STOPPED",
+    "backing_unchanged": true,
+    "dedicated_instance_only": true
+  }
+}

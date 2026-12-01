@@ -1,0 +1,3686 @@
+diff --git a/include/aligned_file_reader.h b/include/aligned_file_reader.h
+index 0fad937..56a5dcd 100644
+--- a/include/aligned_file_reader.h
++++ b/include/aligned_file_reader.h
+@@ -103,4 +103,5 @@ class AlignedFileReader {
+                     bool async = false) = 0;
+   virtual int submit_reqs(std::vector<AlignedRead>& read_reqs, IOContext& ctx) = 0;
+   virtual void get_events(IOContext &ctx, int n_ops) = 0;
++  virtual int get_events_some(IOContext &ctx, int max_ops) = 0;
+ };
+diff --git a/include/batch_metrics.h b/include/batch_metrics.h
+new file mode 100644
+index 0000000..0bab23a
+--- /dev/null
++++ b/include/batch_metrics.h
+@@ -0,0 +1,44 @@
++#pragma once
++#include <array>
++#include <chrono>
++#include <thread>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <stdexcept>
++#include <vector>
++namespace batchmetrics {
++inline constexpr uint64_t logical_page_bytes = 4096;
++struct Batch { uint64_t bytes=0; unsigned n=0; std::array<uint64_t,8> retry{}; };
++inline std::vector<std::vector<Batch>> rows;
++inline thread_local int64_t query=-1;
++inline thread_local std::array<uint64_t,8> pending{};
++inline thread_local std::array<bool,8> seen{};
++inline void init(size_t n) { rows.clear(); rows.resize(n); for(auto& r:rows) r.reserve(128); }
++inline void begin(size_t q) { if(q>=rows.size()) throw std::runtime_error("invalid metrics query"); query=q; pending.fill(0);seen.fill(false); }
++inline void end() { for(auto x:seen) if(x) throw std::runtime_error("unfinished retry batch"); query=-1; }
++inline void slot(unsigned s,uint64_t probes) { if(query<0)return; if(s>=8 || seen[s])throw std::runtime_error("duplicate/invalid slot"); seen[s]=true;pending[s]=probes; }
++template<class Reads> inline void completed(const Reads& reads) {
++ if(query<0)return;
++ if(reads.empty() || reads.size()>8)throw std::runtime_error("invalid W8 read batch");
++ Batch b; b.n=reads.size(); b.retry=pending;
++ for(const auto& r:reads){if(r.len!=logical_page_bytes || r.offset%logical_page_bytes)throw std::runtime_error("unexpected read geometry");b.bytes+=r.len;}
++ for(size_t i=b.n;i<8;++i)if(seen[i])throw std::runtime_error("retry outside actual slots");
++ rows.at(query).push_back(b);pending.fill(0);seen.fill(false);
++}
++inline void measurement_gate() {
++ const char* path=std::getenv("CONFLICT_MEASURE_GATE");if(!path)throw std::runtime_error("missing measurement gate");
++ std::ofstream ready(std::string(path)+".ready");ready<<"warmup_complete";ready.close();
++ for(unsigned i=0;i<120000;++i){std::ifstream f(std::string(path)+".release");if(f.good())return;std::this_thread::sleep_for(std::chrono::milliseconds(10));}
++ throw std::runtime_error("measurement gate timeout");
++}
++inline void dump(){
++ const char* path=std::getenv("CONFLICT_BATCH_METRICS"); if(!path)throw std::runtime_error("missing batch metrics path");
++ std::ofstream out(path);if(!out)throw std::runtime_error("cannot open batch metrics");
++ out<<"query_id,batch_id,actual_slots,host_read_submitted,host_read_completed,host_read_bytes_completed,batch_retry_count,slot_retries\n";
++ for(size_t q=0;q<rows.size();++q)for(size_t i=0;i<rows[q].size();++i){const auto& b=rows[q][i];uint64_t total=0;for(size_t s=0;s<b.n;++s)total+=b.retry[s];
++ out<<q<<','<<i<<','<<b.n<<','<<b.n<<','<<b.n<<','<<b.bytes<<','<<total<<',';
++ for(size_t s=0;s<b.n;++s){if(s)out<<';';out<<b.retry[s];}out<<'\n';}
++ if(!out)throw std::runtime_error("batch metrics write failed");
++}
++}
+diff --git a/include/linux_aligned_file_reader.h b/include/linux_aligned_file_reader.h
+index 1a76d78..18f56da 100644
+--- a/include/linux_aligned_file_reader.h
++++ b/include/linux_aligned_file_reader.h
+@@ -37,6 +37,7 @@ class LinuxAlignedFileReader : public AlignedFileReader {
+ 
+   int submit_reqs(std::vector<AlignedRead> &read_reqs, IOContext &ctx);
+   void get_events(IOContext &ctx, int n_ops);
++  int get_events_some(IOContext &ctx, int max_ops);
+ };
+ 
+ #endif
+diff --git a/include/page_batch_profiler.h b/include/page_batch_profiler.h
+new file mode 100644
+index 0000000..c22fbbf
+--- /dev/null
++++ b/include/page_batch_profiler.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <atomic>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <mutex>
++#include <string>
++#include <vector>
++
++namespace diskann {
++
++/* Optional version-2 binary trace of disk-page batches submitted by search
++ * rounds. Disabled unless PAGE_BATCH_PROFILE names an output file. */
++class PageBatchProfiler {
++ public:
++  static PageBatchProfiler &instance(uint32_t sector_len = 0) {
++    static PageBatchProfiler profiler(sector_len);
++    return profiler;
++  }
++
++  bool enabled() const { return enabled_.load(std::memory_order_relaxed); }
++
++  uint64_t begin_query() {
++    if (!enabled()) return kDisabledQueryId;
++    return next_query_id_.fetch_add(1, std::memory_order_relaxed);
++  }
++
++  void record(uint64_t query_id, uint32_t round_id, uint32_t beam_width,
++              uint32_t candidate_count,
++              const std::vector<uint32_t> &page_ids) {
++    if (!enabled() || query_id == kDisabledQueryId || page_ids.empty()) return;
++    if (page_ids.size() >
++        static_cast<size_t>((std::numeric_limits<uint32_t>::max)()))
++      return;
++
++    std::lock_guard<std::mutex> guard(mu_);
++    if (records_written_ >= max_records_ || !output_) return;
++
++    const uint32_t count = static_cast<uint32_t>(page_ids.size());
++    write_scalar(query_id);
++    write_scalar(round_id);
++    write_scalar(beam_width);
++    write_scalar(candidate_count);
++    write_scalar(count);
++    output_.write(reinterpret_cast<const char *>(page_ids.data()),
++                  static_cast<std::streamsize>(sizeof(uint32_t) * count));
++    if (!output_) {
++      enabled_.store(false, std::memory_order_relaxed);
++      std::cerr << "page-batch profiler disabled after a write failure"
++                << std::endl;
++      return;
++    }
++    ++records_written_;
++  }
++
++  PageBatchProfiler(const PageBatchProfiler &) = delete;
++  PageBatchProfiler &operator=(const PageBatchProfiler &) = delete;
++
++ private:
++  static constexpr uint64_t kDisabledQueryId =
++      (std::numeric_limits<uint64_t>::max)();
++
++  explicit PageBatchProfiler(uint32_t sector_len)
++      : enabled_(false),
++        next_query_id_(0),
++        records_written_(0),
++        max_records_(read_max_records()) {
++    const char *path = std::getenv("PAGE_BATCH_PROFILE");
++    if (path == nullptr || *path == '\0') return;
++
++    output_.open(path, std::ios::binary | std::ios::trunc);
++    if (!output_) {
++      std::cerr << "Unable to open PAGE_BATCH_PROFILE output: " << path
++                << std::endl;
++      return;
++    }
++
++    const char magic[8] = {'P', 'A', 'G', 'E', 'B', 'T', '2', '\0'};
++    const uint32_t version = 2;
++    const uint64_t reserved = 0;
++    output_.write(magic, sizeof(magic));
++    write_scalar(version);
++    write_scalar(sector_len);
++    write_scalar(reserved);
++    if (!output_) {
++      output_.close();
++      return;
++    }
++    enabled_.store(true, std::memory_order_relaxed);
++  }
++
++  ~PageBatchProfiler() {
++    std::lock_guard<std::mutex> guard(mu_);
++    if (output_) output_.flush();
++  }
++
++  static uint64_t read_max_records() {
++    const char *value = std::getenv("PAGE_BATCH_PROFILE_MAX_RECORDS");
++    if (value == nullptr || *value == '\0')
++      return (std::numeric_limits<uint64_t>::max)();
++    char *end = nullptr;
++    const unsigned long long parsed = std::strtoull(value, &end, 10);
++    if (end == value || *end != '\0')
++      return (std::numeric_limits<uint64_t>::max)();
++    return static_cast<uint64_t>(parsed);
++  }
++
++  template <typename Value>
++  void write_scalar(const Value &value) {
++    output_.write(reinterpret_cast<const char *>(&value), sizeof(Value));
++  }
++
++  std::atomic<bool> enabled_;
++  std::atomic<uint64_t> next_query_id_;
++  uint64_t records_written_;
++  const uint64_t max_records_;
++  std::mutex mu_;
++  std::ofstream output_;
++};
++
++}  // namespace diskann
++
+diff --git a/include/percentile_stats.h b/include/percentile_stats.h
+index 39ff31c..ba4f9eb 100644
+--- a/include/percentile_stats.h
++++ b/include/percentile_stats.h
+@@ -27,11 +27,55 @@ namespace diskann {
+     unsigned n_8k = 0;          // # of 8kB reads
+     unsigned n_12k = 0;         // # of 12kB reads
+     unsigned n_ios = 0;         // total # of IOs issued
++    unsigned n_nodes = 0;       // exact node records accessed from disk pages
+     unsigned read_size = 0;     // total # of bytes read
+     unsigned n_cmps_saved = 0;  // # cmps saved
+     unsigned n_cmps = 0;        // # cmps
+     unsigned n_cache_hits = 0;  // # cache_hits
+     unsigned n_hops = 0;        // # search hops
++    uint64_t retry_count = 0;
++    uint64_t conflict_slot_count = 0;
++    uint64_t replacement_count = 0;
++    uint64_t fallback_count = 0;
++    uint64_t max_slot_retry_observed = 0;
++    uint64_t retry_limit_stop_count = 0;
++    uint64_t candidate_exhausted_count = 0;
++    uint64_t zero_probe_fallback_count = 0;
++
++    // Page-cache slot-refill diagnostics. Refills are speculative physical
++    // reads and do not consume the logical search I/O budget.
++    unsigned slot_refill_batches = 0;
++    unsigned slot_refill_ios = 0;
++    unsigned slot_refill_prefetch_hits = 0;
++    unsigned slot_refill_unused_pages = 0;
++    unsigned slot_refill_disk_batches = 0;
++    unsigned slot_refill_disk_width_sum = 0;
++    unsigned slot_refill_logical_disk_ios = 0;
++
++    // Resource-aware best-first search diagnostics. These are zero when
++    // DISKANN_RABFS is disabled and do not affect search semantics.
++    unsigned rabfs_batches = 0;
++    unsigned rabfs_pool_candidates = 0;
++    unsigned rabfs_unique_resources = 0;
++    unsigned rabfs_resource_collisions = 0;
++    unsigned rabfs_channel_overlap_pairs = 0;
++    unsigned rabfs_die_overlap_pairs = 0;
++    unsigned rabfs_reordered_positions = 0;
++    unsigned rabfs_authoritative_batches = 0;
++    unsigned rabfs_footprint_pages = 0;
++    unsigned rabfs_admission_waves = 0;
++    unsigned rabfs_io_submissions = 0;
++    unsigned rabfs_global_admissions = 0;
++    float rabfs_global_wait_us = 0;
++    unsigned rabfs_candidate_substitutions = 0;
++    float rabfs_ann_distance_penalty = 0;
++    unsigned rabfs_fast_path_batches = 0;
++    unsigned rabfs_slow_path_batches = 0;
++    unsigned rabfs_conflict_slots = 0;
++    unsigned rabfs_pool_expansions = 0;
++    unsigned rabfs_rejected_distance = 0;
++    unsigned rabfs_rejected_saving = 0;
++    uint64_t rabfs_estimated_saving_ns = 0;
+   };
+ 
+   template<typename T>
+diff --git a/include/pq_flash_index.h b/include/pq_flash_index.h
+index 95643a6..3bb66cd 100644
+--- a/include/pq_flash_index.h
++++ b/include/pq_flash_index.h
+@@ -14,6 +14,7 @@
+ #include "neighbor.h"
+ #include "parameters.h"
+ #include "percentile_stats.h"
++#include "ssd_topology_runtime.h"
+ #include "pq_table.h"
+ #include "utils.h"
+ #include "windows_customizations.h"
+@@ -22,7 +23,10 @@
+ 
+ #define MAX_GRAPH_DEGREE 512
+ #define MAX_N_CMPS 16384
+-#define SECTOR_LEN (_u64) 4096
++#ifndef DISKANN_SECTOR_LEN
++#define DISKANN_SECTOR_LEN 4096
++#endif
++#define SECTOR_LEN (_u64) DISKANN_SECTOR_LEN
+ #define MAX_N_SECTOR_READS 128
+ #define MAX_PQ_CHUNKS 256
+ 
+@@ -101,6 +105,8 @@ namespace diskann {
+         const _u32 mem_L);
+ 
+     DISKANN_DLLEXPORT void load_cache_list(std::vector<uint32_t> &node_list);
++    DISKANN_DLLEXPORT void load_page_cache_list(
++        const std::vector<uint32_t> &page_list);
+ 
+ #ifdef EXEC_ENV_OLS
+     DISKANN_DLLEXPORT void generate_cache_list_from_sample_queries(
+@@ -112,6 +118,10 @@ namespace diskann {
+         std::string sample_bin, _u64 l_search, _u64 beamwidth,
+         _u64 num_nodes_to_cache, uint32_t num_threads,
+         std::vector<uint32_t> &node_list, bool use_pagesearch, const _u32 mem_L);
++    DISKANN_DLLEXPORT void generate_page_cache_list_from_sample_queries(
++        std::string sample_bin, _u64 l_search, _u64 beamwidth,
++        _u64 node_equivalent_budget, uint32_t num_threads,
++        std::vector<uint32_t> &page_list, const _u32 mem_L);
+ #endif
+ 
+     DISKANN_DLLEXPORT void cache_bfs_levels(_u64 num_nodes_to_cache,
+@@ -257,11 +267,17 @@ namespace diskann {
+     T *                       coord_cache_buf = nullptr;
+     tsl::robin_map<_u32, T *> coord_cache;
+ 
++    // Page-hotset cache. The budget is expressed in node-equivalent bytes,
++    // but each selected 16-KB page is stored exactly once.
++    char *              page_cache_buf = nullptr;
++    std::vector<char *> page_cache_pages_;
++
+     // thread-specific scratch
+     ConcurrentQueue<ThreadData<T>> thread_data;
+     _u64                           max_nthreads;
+     bool                           load_flag = false;
+     bool                           count_visited_nodes = false;
++    bool                           count_visited_pages = false;
+     bool                           count_visited_nbrs = false;
+     bool                           reorder_data_exists = false;
+     _u64                           reoreder_data_offset = 0;
+@@ -274,6 +290,10 @@ namespace diskann {
+     bool use_page_search_ = true;
+     std::vector<unsigned> id2page_;
+     std::vector<std::vector<unsigned>> gp_layout_;
++    std::vector<uint64_t> page_sector_offsets_;  // starting sector offset for each partition
++    std::vector<uint64_t> page_sector_counts_;   // number of sectors for each partition
++    std::vector<uint64_t> page_visit_counter_;
++    std::unique_ptr<SSDTopologyRuntime> topology_runtime_;
+ 
+     bool use_sq_ = false;
+     float* mins = nullptr;
+diff --git a/include/retry_limit.h b/include/retry_limit.h
+new file mode 100644
+index 0000000..9213412
+--- /dev/null
++++ b/include/retry_limit.h
+@@ -0,0 +1,102 @@
++#pragma once
++#include "batch_metrics.h"
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <iostream>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++namespace diskann {
++// Parse once before warmup. A zero limit is deliberately not accepted.
++class RetryLimit {
++ public:
++  static const RetryLimit& instance() { static RetryLimit v; return v; }
++  bool allows(uint64_t probes) const { return limit_ < 0 || probes < uint64_t(limit_); }
++  int limit() const { return limit_; }
++  const std::string& state() const { return state_; }
++  void verify_avoid(bool actual) const {
++    if (actual != (state_ != "not_applicable"))
++      throw std::runtime_error("Actual algorithm avoid switch disagrees with retry config");
++  }
++ private:
++  int limit_ = -1;
++  std::string state_;
++  RetryLimit() {
++    const char* value = std::getenv("CONFLICT_RETRY_MAX");
++    if (!value) throw std::runtime_error("CONFLICT_RETRY_MAX must be explicit");
++    state_ = value;
++    if (state_ == "1" || state_ == "2" || state_ == "3") limit_ = state_[0] - '0';
++    else if (state_ != "unlimited" && state_ != "not_applicable")
++      throw std::runtime_error("Invalid CONFLICT_RETRY_MAX (expected 1/2/3/unlimited/not_applicable)");
++    const char* enabled = std::getenv("CONFLICT_AVOID_ENABLED");
++    if (!enabled || (std::string(enabled) != "0" && std::string(enabled) != "1"))
++      throw std::runtime_error("CONFLICT_AVOID_ENABLED must be 0 or 1");
++    if ((std::string(enabled) == "0") != (state_ == "not_applicable"))
++      throw std::runtime_error("Avoid enabled/limit state mismatch");
++    std::cout << "RETRY_CONFIG AVOID=" << enabled << " RETRY_MAX=" << state_
++              << " SCOPE=per_conflicting_slot_per_batch" << std::endl;
++  }
++};
++
++class RetrySlotTrace {
++ public:
++  static RetrySlotTrace& instance() { static RetrySlotTrace v; return v; }
++  void record(uint64_t q, unsigned batch, unsigned slot, unsigned original_node,
++              unsigned original_page, unsigned final_node, unsigned final_page,
++              uint64_t probes, bool replaced, bool blocked) {
++    if (q == std::numeric_limits<uint64_t>::max() || !out_.is_open()) return;
++    const auto& cap = RetryLimit::instance();
++    out_ << q << ',' << batch << ',' << slot << ',' << original_node << ','
++         << original_page << ',' << final_node << ',' << final_page << ',' << probes
++         << ',' << cap.state() << ',' << (replaced ? "replaced" : "fallback")
++         << ',' << int(cap.limit() > 0 && probes == uint64_t(cap.limit()))
++         << ',' << int(!replaced && !blocked) << ','
++         << (replaced ? "replaced" : blocked ? "retry_limit" : "candidate_exhausted") << '\n';
++    if (!out_) throw std::runtime_error("Retry slot trace write failed");
++  }
++ private:
++  std::ofstream out_;
++  RetrySlotTrace() {
++    const char* path = std::getenv("CONFLICT_RETRY_SLOTS");
++    if (path && *path) {
++      out_.open(path);
++      out_ << "query_id,batch_id,slot,original_node,original_page,final_node,final_page,slot_retry_count,retry_max,outcome,budget_reached,candidate_loop_exhausted,stop_reason\n";
++      if (!out_) throw std::runtime_error("Cannot create retry slot trace");
++    }
++  }
++};
++
++// Construct exactly once for each conflicting slot. Call take() only after
++// skipping already selected candidates and before evaluating compatibility.
++class SlotRetryBudget {
++ public:
++  bool take() {
++    if (!RetryLimit::instance().allows(probes_)) { blocked_ = true; return false; }
++    ++probes_;
++    return true;
++  }
++  uint64_t probes() const { return probes_; }
++  template<class Stats>
++  void finish(Stats* stats, uint64_t q, unsigned batch, unsigned slot,
++              unsigned old_node, unsigned old_page, unsigned node, unsigned page,
++              bool replaced) const {
++    if (stats) {
++      stats->max_slot_retry_observed = std::max(stats->max_slot_retry_observed, probes_);
++      if (!replaced) {
++        if (blocked_) ++stats->retry_limit_stop_count;
++        else ++stats->candidate_exhausted_count;
++        if (!probes_) ++stats->zero_probe_fallback_count;
++      }
++    }
++    batchmetrics::slot(slot, probes_);
++    RetrySlotTrace::instance().record(stats ? q : std::numeric_limits<uint64_t>::max(),
++       batch, slot, old_node, old_page, node, page, probes_, replaced, blocked_);
++  }
++ private:
++  uint64_t probes_ = 0;
++  bool blocked_ = false;
++};
++} // namespace diskann
+diff --git a/include/retry_probe_trace.h b/include/retry_probe_trace.h
+new file mode 100644
+index 0000000..3489886
+--- /dev/null
++++ b/include/retry_probe_trace.h
+@@ -0,0 +1,33 @@
++#pragma once
++#include <cstdint>
++#include <cstdlib>
++#include <fstream>
++#include <limits>
++#include <stdexcept>
++#include <vector>
++namespace diskann {
++// Only enabled in diagnostic runs. No file work in performance runs.
++class RetryProbeTrace {
++ public:
++  static RetryProbeTrace& instance() { static RetryProbeTrace t; return t; }
++  bool enabled() const { return out_.is_open(); }
++  void record(uint64_t q,unsigned batch,unsigned slot,unsigned page,bool ok,
++              const std::vector<unsigned>& others, unsigned node = UINT32_MAX, uint64_t probe_index = 0) {
++    if(q==std::numeric_limits<uint64_t>::max() || !out_.is_open()) return;
++    out_ << q << ',' << batch << ',' << slot << ',' << page << ',' << int(ok) << ',';
++    for(size_t i=0;i<others.size();++i) out_ << (i?";":"") << others[i];
++    out_ << ',' << node << ',' << probe_index << '\n';
++    if(!out_) throw std::runtime_error("Retry trace write failed");
++  }
++ private:
++  std::ofstream out_;
++  RetryProbeTrace() {
++    const char* p=std::getenv("CONFLICT_RETRY_TRACE");
++    if(p && *p) {
++      out_.open(p);
++      out_ << "query_id,batch_id,slot,candidate_page,compatible,other_selected_pages,candidate_node,probe_index\n";
++      if(!out_) throw std::runtime_error("Cannot create retry trace");
++    }
++  }
++};
++}
+diff --git a/include/ssd_topology.h b/include/ssd_topology.h
+new file mode 100644
+index 0000000..a82e082
+--- /dev/null
++++ b/include/ssd_topology.h
+@@ -0,0 +1,128 @@
++// Lightweight host-side model of the SSD resource hierarchy.
++// The model is deliberately advisory: the FTL remains the authority and the
++// read path must continue to work when the predicted mapping is stale.
++#pragma once
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <limits>
++#include <vector>
++
++namespace diskann {
++
++struct SSDTopologyConfig {
++  bool enabled = false;
++  uint32_t channels = 8;
++  uint32_t dies_per_channel = 8;
++  uint32_t planes_per_die = 4;
++  bool channel_first = false;
++
++  static uint32_t env_u32(const char *name, uint32_t fallback,
++                          uint32_t minimum, uint32_t maximum) {
++    const char *raw = std::getenv(name);
++    if (raw == nullptr || *raw == '\0') return fallback;
++    char *end = nullptr;
++    unsigned long value = std::strtoul(raw, &end, 10);
++    if (end == raw || *end != '\0') return fallback;
++    value = std::max<unsigned long>(minimum, std::min<unsigned long>(maximum, value));
++    return static_cast<uint32_t>(value);
++  }
++
++  static bool env_bool(const char *name, bool fallback) {
++    const char *raw = std::getenv(name);
++    if (raw == nullptr) return fallback;
++    return raw[0] == '1' || raw[0] == 'y' || raw[0] == 'Y' ||
++           raw[0] == 't' || raw[0] == 'T';
++  }
++
++  static SSDTopologyConfig from_environment() {
++    SSDTopologyConfig cfg;
++    cfg.enabled = env_bool("DISKANN_RABFS", false);
++    cfg.channels = env_u32("DISKANN_SSD_CHANNELS", cfg.channels, 1, 256);
++    cfg.dies_per_channel = env_u32("DISKANN_SSD_DIES_PER_CHANNEL",
++                                   cfg.dies_per_channel, 1, 256);
++    cfg.planes_per_die = env_u32("DISKANN_SSD_PLANES_PER_DIE",
++                                 cfg.planes_per_die, 1, 32);
++    const char *placement = std::getenv("DISKANN_SSD_PLACEMENT");
++    cfg.channel_first = placement != nullptr &&
++                        (std::strcmp(placement, "channel-stripe") == 0 ||
++                         std::strcmp(placement, "stripe") == 0);
++    return cfg;
++  }
++};
++
++struct SSDResourceTag {
++  uint32_t channel = 0;
++  uint32_t die = 0;
++  uint32_t plane = 0;
++
++  uint64_t die_key() const {
++    return (static_cast<uint64_t>(channel) << 32) | die;
++  }
++};
++
++// Predict either the plane-first mapping used by multi-plane FEMU or the
++// channel-first mapping used by the striped baseline. This is only a
++// scheduling hint; stale/aged mappings are handled by the FTL fallback.
++inline SSDResourceTag predict_ssd_resource(uint64_t lpn,
++                                           const SSDTopologyConfig &cfg) {
++  SSDResourceTag tag;
++  const uint32_t planes = std::max<uint32_t>(1, cfg.planes_per_die);
++  const uint32_t dies = std::max<uint32_t>(1, cfg.dies_per_channel);
++  const uint32_t channels = std::max<uint32_t>(1, cfg.channels);
++  if (cfg.channel_first) {
++    tag.channel = static_cast<uint32_t>(lpn % channels);
++    uint64_t cursor = lpn / channels;
++    tag.die = static_cast<uint32_t>(cursor % dies);
++    tag.plane = static_cast<uint32_t>((cursor / dies) % planes);
++  } else {
++    tag.plane = static_cast<uint32_t>(lpn % planes);
++    uint64_t cursor = lpn / planes;
++    tag.die = static_cast<uint32_t>(cursor % dies);
++    tag.channel = static_cast<uint32_t>((cursor / dies) % channels);
++  }
++  return tag;
++}
++
++// Return a resource-aware submission permutation for an already frozen I/O
++// batch. The input offsets, and therefore the candidate set and I/O budget,
++// are never changed. Ties retain the original best-first order.
++inline std::vector<size_t> resource_aware_submission_order(
++    const std::vector<uint64_t> &byte_offsets,
++    const SSDTopologyConfig &cfg) {
++  std::vector<size_t> remaining;
++  remaining.reserve(byte_offsets.size());
++  for (size_t i = 0; i < byte_offsets.size(); ++i) remaining.push_back(i);
++
++  std::vector<size_t> order;
++  order.reserve(byte_offsets.size());
++  std::vector<uint64_t> used_dies;
++  used_dies.reserve(byte_offsets.size());
++
++  while (!remaining.empty()) {
++    size_t best_pos = 0;
++    uint32_t best_conflicts = (std::numeric_limits<uint32_t>::max)();
++    for (size_t pos = 0; pos < remaining.size(); ++pos) {
++      const size_t candidate = remaining[pos];
++      const uint64_t die =
++          predict_ssd_resource(byte_offsets[candidate] / 4096, cfg).die_key();
++      const uint32_t conflicts = static_cast<uint32_t>(
++          std::count(used_dies.begin(), used_dies.end(), die));
++      if (conflicts < best_conflicts) {
++        best_pos = pos;
++        best_conflicts = conflicts;
++      }
++    }
++
++    const size_t selected = remaining[best_pos];
++    order.push_back(selected);
++    used_dies.push_back(
++        predict_ssd_resource(byte_offsets[selected] / 4096, cfg).die_key());
++    remaining.erase(remaining.begin() + static_cast<ptrdiff_t>(best_pos));
++  }
++  return order;
++}
++
++}  // namespace diskann
+diff --git a/include/ssd_topology_runtime.h b/include/ssd_topology_runtime.h
+new file mode 100644
+index 0000000..c224c8a
+--- /dev/null
++++ b/include/ssd_topology_runtime.h
+@@ -0,0 +1,264 @@
++#pragma once
++
++#include <atomic>
++#include <algorithm>
++#include <cstdint>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <unordered_map>
++#include <vector>
++
++#include "ssd_topology.h"
++
++namespace diskann {
++
++constexpr uint32_t FEMU_TOPOLOGY_ABI_MAGIC = 0x544f504fU;
++constexpr uint16_t FEMU_TOPOLOGY_ABI_VERSION = 1U;
++constexpr uint32_t FEMU_TOPOLOGY_FLAG_DELTA_OVERFLOW = 1U << 0;
++
++#pragma pack(push, 1)
++struct FEMUTopologyInfo {
++  uint32_t magic;
++  uint16_t version;
++  uint16_t header_bytes;
++  uint32_t sector_bytes;
++  uint32_t sectors_per_page;
++  uint32_t channels;
++  uint32_t dies_per_channel;
++  uint32_t planes_per_die;
++  uint32_t placement_mode;
++  uint64_t total_lpn;
++  uint64_t mapping_epoch;
++  uint64_t page_read_latency_ns;
++  uint64_t channel_transfer_latency_ns;
++};
++
++struct FEMUTopologyMapHeader {
++  uint32_t magic;
++  uint16_t version;
++  uint16_t header_bytes;
++  uint32_t record_count;
++  uint32_t flags;
++  uint64_t mapping_epoch;
++  uint64_t oldest_delta_epoch;
++};
++
++struct FEMUTopologyMapRecord {
++  uint64_t lpn;
++  uint64_t ppa;
++  uint16_t channel;
++  uint16_t die;
++  uint16_t plane;
++  uint16_t valid;
++  uint32_t block;
++  uint32_t page;
++};
++
++struct FEMUTopologyDeltaRecord {
++  uint64_t epoch;
++  FEMUTopologyMapRecord mapping;
++};
++
++struct FEMUTopologyStateHeader {
++  uint32_t magic;
++  uint16_t version;
++  uint16_t header_bytes;
++  uint32_t channel_count;
++  uint32_t die_count;
++  uint64_t mapping_epoch;
++  uint64_t sample_time_ns;
++};
++
++struct FEMUTopologyChannelState {
++  uint16_t channel;
++  uint16_t reserved0;
++  uint32_t reserved1;
++  uint64_t wait_ns;
++  uint64_t gc_wait_ns;
++};
++
++struct FEMUTopologyDieState {
++  uint16_t channel;
++  uint16_t die;
++  uint32_t reserved;
++  uint64_t wait_ns;
++  uint64_t gc_wait_ns;
++};
++#pragma pack(pop)
++
++struct SSDPhysicalPageTag {
++  uint64_t lpn = 0;
++  uint64_t ppa = 0;
++  uint16_t channel = 0;
++  uint16_t die = 0;
++  uint16_t plane = 0;
++  uint32_t block = 0;
++  uint32_t page = 0;
++  bool valid = false;
++
++  uint64_t die_key() const {
++    return (static_cast<uint64_t>(channel) << 32) | die;
++  }
++};
++
++struct SSDRequestFootprint {
++  std::vector<SSDPhysicalPageTag> pages;
++  bool authoritative = false;
++};
++
++struct SSDCompactResourceTag {
++  uint32_t die_mask = 0;
++  uint8_t channel_mask = 0;
++  uint8_t max_channel_pages = 0;
++  bool self_conflict = false;
++  uint16_t die_index = 0;
++  uint8_t channel = 0;
++  uint8_t read_rounds = 0;
++  uint8_t transfer_pages = 0;
++  bool valid = false;
++  bool authoritative = false;
++};
++
++inline bool compact_conflicts_with_prior(const SSDCompactResourceTag &tag,
++                                        uint32_t prior_dies) {
++  return !tag.valid || (tag.die_mask & prior_dies) != 0;
++}
++
++inline uint64_t encode_compact_footprint(const SSDRequestFootprint &f,
++                                           unsigned channels, unsigned dies) {
++  if (f.pages.empty() || f.pages.size()>255 || channels!=8 || dies!=4) return 0;
++  uint32_t mask=0; uint8_t cmask=0; unsigned dc[32]={}, cc[8]={};
++  unsigned maxd=0, maxc=0; bool self=false;
++  for(const auto &p:f.pages) {
++    if(!p.valid || p.channel>=channels || p.die>=dies) return 0;
++    unsigned key=p.channel*dies+p.die;
++    uint32_t bit=uint32_t{1}<<key;
++    self=self || bool(mask&bit); mask|=bit; cmask|=uint8_t(1u<<p.channel);
++    maxd=std::max(maxd,++dc[key]); maxc=std::max(maxc,++cc[p.channel]);
++  }
++  if(maxc>15) return 0;
++  return uint64_t(mask) | (uint64_t(f.pages.size())<<32) |
++      (uint64_t(maxd)<<40) | (uint64_t(cmask)<<48) | (uint64_t{1}<<56) |
++      (uint64_t(f.authoritative)<<57) | (uint64_t(self)<<58) | (uint64_t(maxc)<<59);
++}
++inline SSDCompactResourceTag decode_compact_footprint(uint64_t p) {
++  SSDCompactResourceTag t; t.die_mask=uint32_t(p);
++  t.transfer_pages=uint8_t(p>>32); t.read_rounds=uint8_t(p>>40);
++  t.channel_mask=uint8_t(p>>48); t.valid=bool((p>>56)&1);
++  t.authoritative=bool((p>>57)&1); t.self_conflict=bool((p>>58)&1);
++  t.max_channel_pages=uint8_t((p>>59)&15);
++  if(t.die_mask) { t.die_index=uint16_t(__builtin_ctz(t.die_mask)); t.channel=t.die_index/4; }
++  return t;
++}
++
++struct SSDResourceStateSnapshot {
++  uint64_t mapping_epoch = 0;
++  uint64_t sample_time_ns = 0;
++  uint64_t page_read_latency_ns = 0;
++  uint64_t channel_transfer_latency_ns = 0;
++  uint32_t channels = 0;
++  uint32_t dies_per_channel = 0;
++  std::vector<uint64_t> channel_wait_ns;
++  std::vector<uint64_t> channel_gc_wait_ns;
++  std::vector<uint64_t> die_wait_ns;
++  std::vector<uint64_t> die_gc_wait_ns;
++};
++
++class SSDTopologyRuntime {
++ public:
++  SSDTopologyRuntime();
++  ~SSDTopologyRuntime();
++
++  SSDTopologyRuntime(const SSDTopologyRuntime &) = delete;
++  SSDTopologyRuntime &operator=(const SSDTopologyRuntime &) = delete;
++
++  bool initialize(const std::string &index_path,
++                  const std::vector<uint64_t> &page_offsets,
++                  uint64_t request_bytes,
++                  const SSDTopologyConfig &fallback_config);
++  void stop();
++
++  bool authoritative() const { return authoritative_.load(); }
++  uint64_t mapping_epoch() const { return mapping_epoch_.load(); }
++  SSDRequestFootprint footprint_for_page(uint32_t page_id) const;
++  std::vector<SSDRequestFootprint> footprints_for_pages(
++      const std::vector<uint32_t> &page_ids) const;
++  SSDCompactResourceTag compact_tag_for_page(uint32_t page_id) const;
++  uint64_t compact_resource_wait_ns(
++      const SSDCompactResourceTag &tag) const;
++  uint64_t compact_service_ns(const SSDCompactResourceTag &tag) const;
++  SSDResourceStateSnapshot resource_state() const;
++
++  uint64_t full_rebuilds() const { return full_rebuilds_.load(); }
++  uint64_t delta_updates() const { return delta_updates_.load(); }
++  uint64_t delta_overflows() const { return delta_overflows_.load(); }
++
++ private:
++  struct FileExtent {
++    uint64_t logical = 0;
++    uint64_t physical = 0;
++    uint64_t length = 0;
++  };
++
++  bool open_devices();
++  bool query_info(FEMUTopologyInfo &info) const;
++  bool query_map_range(uint64_t start_lpn, uint32_t count,
++                       std::vector<FEMUTopologyMapRecord> &records,
++                       uint64_t &epoch) const;
++  bool query_deltas(uint64_t since_epoch,
++                    std::vector<FEMUTopologyDeltaRecord> &records,
++                    FEMUTopologyMapHeader &header) const;
++  bool query_resource_state(SSDResourceStateSnapshot &snapshot) const;
++  bool load_fiemap(const std::string &path);
++  bool discover_partition_start();
++  bool file_offset_to_lpn(uint64_t file_offset, uint64_t &lpn) const;
++  bool rebuild_full_mapping();
++  void apply_delta(const FEMUTopologyDeltaRecord &delta);
++  void refresh_loop();
++  SSDRequestFootprint predicted_footprint(uint64_t file_offset) const;
++  uint64_t pack_compact_tag(const SSDRequestFootprint &footprint) const;
++  static SSDCompactResourceTag unpack_compact_tag(uint64_t packed);
++  void refresh_compact_tag_locked(uint32_t page_id);
++  void publish_resource_state(const SSDResourceStateSnapshot &snapshot);
++
++  mutable std::mutex mutex_;
++  std::vector<SSDRequestFootprint> page_footprints_;
++  std::unique_ptr<std::atomic<uint64_t>[]> compact_page_tags_;
++  size_t compact_page_tag_count_ = 0;
++  std::unique_ptr<std::atomic<uint64_t>[]> compact_channel_wait_ns_;
++  std::unique_ptr<std::atomic<uint64_t>[]> compact_die_wait_ns_;
++  size_t compact_channel_count_ = 0;
++  size_t compact_die_count_ = 0;
++  std::atomic<uint64_t> compact_page_read_latency_ns_{80000};
++  std::atomic<uint64_t> compact_channel_transfer_latency_ns_{5000};
++  std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>>
++      lpn_references_;
++  SSDResourceStateSnapshot resource_state_;
++  std::vector<FileExtent> extents_;
++  std::vector<uint64_t> page_offsets_;
++  std::string index_path_;
++  std::string controller_path_;
++  uint64_t request_bytes_ = 0;
++  uint64_t flash_page_bytes_ = 4096;
++  uint64_t partition_start_bytes_ = 0;
++  SSDTopologyConfig fallback_config_;
++  int controller_fd_ = -1;
++  int index_fd_ = -1;
++  uint32_t mapping_refresh_ms_ = 100;
++  uint32_t state_refresh_us_ = 1000;
++  std::thread refresh_thread_;
++  std::atomic<bool> stopping_{false};
++  std::atomic<bool> authoritative_{false};
++  std::atomic<uint64_t> mapping_epoch_{0};
++  std::atomic<uint64_t> full_rebuilds_{0};
++  std::atomic<uint64_t> delta_updates_{0};
++  std::atomic<uint64_t> delta_overflows_{0};
++};
++
++std::vector<size_t> resource_aware_submission_order(
++    const std::vector<SSDRequestFootprint> &footprints,
++    const SSDResourceStateSnapshot &state);
++
++}  // namespace diskann
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 51553d2..84636ac 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -11,7 +11,7 @@ else()
+         linux_aligned_file_reader.cpp math_utils.cpp natural_number_map.cpp
+         natural_number_set.cpp memory_mapper.cpp partition_and_pq.cpp
+         pq_flash_index.cpp logger.cpp utils.cpp page_search.cpp visit_freq.cpp
+-        range_search.cpp)
++        range_search.cpp ssd_topology_runtime.cpp)
+     add_library(${PROJECT_NAME} ${CPP_SOURCES})
+     add_library(${PROJECT_NAME}_s STATIC ${CPP_SOURCES})
+ endif()
+diff --git a/src/aux_utils.cpp b/src/aux_utils.cpp
+index de96bf6..b35cb61 100644
+--- a/src/aux_utils.cpp
++++ b/src/aux_utils.cpp
+@@ -814,8 +814,10 @@ namespace diskann {
+     max_node_len =
+         (((_u64) width_u32 + 1) * sizeof(unsigned)) + (ndims_64 * sizeof(T));
+     nnodes_per_sector = SECTOR_LEN / max_node_len;
++    //nnodes_per_sector=10;
+ 
+     diskann::cout << "medoid: " << medoid << "B" << std::endl;
++    diskann::cout << "SECTOR_LEN: " << SECTOR_LEN << "B" << std::endl;
+     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
+     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B"
+                   << std::endl;
+diff --git a/src/linux_aligned_file_reader.cpp b/src/linux_aligned_file_reader.cpp
+index cff87f0..95ed022 100644
+--- a/src/linux_aligned_file_reader.cpp
++++ b/src/linux_aligned_file_reader.cpp
+@@ -220,6 +220,7 @@ int LinuxAlignedFileReader::submit_reqs(std::vector<AlignedRead> &read_reqs,
+     io_prep_pread(cb.data() + j, this->file_desc, read_reqs[j].buf,
+                   read_reqs[j].len,
+                   read_reqs[j].offset);
++    cb[j].data = reinterpret_cast<void*>(static_cast<uintptr_t>(read_reqs[j].len));
+   }
+   for (int i = 0; i < n_ops; i++) {
+     cbs[i] = cb.data() + i;
+@@ -244,4 +245,20 @@ void LinuxAlignedFileReader::get_events(IOContext& ctx, int n_ops) {
+     std::cerr << "io_getevents() failed; returned " << ret;
+     exit(-1);
+   }
+-}
+\ No newline at end of file
++  for(const auto& event:evts) {
++    if(event.res != static_cast<long>(reinterpret_cast<uintptr_t>(event.data)) || event.res2 != 0) {
++      std::cerr << "Incomplete async AIO read" << std::endl; exit(2);
++    }
++  }
++}
++
++int LinuxAlignedFileReader::get_events_some(IOContext& ctx, int max_ops) {
++  if (max_ops <= 0) return 0;
++  std::vector<io_event_t> evts(max_ops);
++  const int ret = io_getevents(ctx, 1, (int64_t) max_ops, evts.data(), nullptr);
++  if (ret <= 0) {
++    std::cerr << "io_getevents(min=1) failed; returned " << ret;
++    exit(-1);
++  }
++  return ret;
++}
+diff --git a/src/page_search.cpp b/src/page_search.cpp
+index 3b11f0d..1c7406e 100644
+--- a/src/page_search.cpp
++++ b/src/page_search.cpp
+@@ -1,11 +1,40 @@
++#include "retry_limit.h"
++#include "retry_probe_trace.h"
+ #include <immintrin.h>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <cmath>
++#include <iterator>
++#include <mutex>
++#include <set>
++#include <unordered_map>
+ #include "logger.h"
++#include "page_batch_profiler.h"
+ #include "percentile_stats.h"
+ #include "pq_flash_index.h"
++#include "ssd_topology.h"
+ #include "timer.h"
+ 
++namespace {
++unsigned env_unsigned(const char *name, unsigned fallback) {
++  const char *env = std::getenv(name);
++  if (!env) return fallback;
++  char *end = nullptr;
++  const unsigned long parsed = std::strtoul(env, &end, 10);
++  return end != env && *end == '\0' ? static_cast<unsigned>(parsed) : fallback;
++}
++
++float env_float(const char *name, float fallback, float minimum, float maximum) {
++  const char *env = std::getenv(name);
++  if (!env) return fallback;
++  char *end = nullptr;
++  const float parsed = std::strtof(env, &end);
++  if (end == env || *end != '\0' || !std::isfinite(parsed)) return fallback;
++  return std::max(minimum, std::min(maximum, parsed));
++}
++}  // namespace
++
+ namespace diskann {
+   template<typename T>
+   void PQFlashIndex<T>::load_partition_data(const std::string &index_prefix,
+@@ -32,14 +61,26 @@ namespace diskann {
+     }
+     this->id2page_.resize(nd);
+     part.read((char *) id2page_.data(), sizeof(unsigned) * nd);
+-    diskann::cout << "Load partition data done." << std::endl;
++
++    // Precompute sector offsets for each partition
++    this->page_sector_offsets_.resize(partition_nums);
++    this->page_sector_counts_.resize(partition_nums);
++    uint64_t current_sector = 1;  // sector 0 is the header
++    for (unsigned i = 0; i < partition_nums; i++) {
++      uint64_t bytes_needed = (uint64_t)this->gp_layout_[i].size() * this->max_node_len;
++      uint64_t sectors_needed = (bytes_needed + SECTOR_LEN - 1) / SECTOR_LEN;
++      this->page_sector_offsets_[i] = current_sector * SECTOR_LEN;
++      this->page_sector_counts_[i] = sectors_needed;
++      current_sector += sectors_needed;
++    }
++    diskann::cout << "Load partition data done. Total sectors: " << current_sector << std::endl;
+   }
+ 
+   template<typename T>
+   void PQFlashIndex<T>::page_search(
+       const T *query1, const _u64 k_search, const _u32 mem_L, const _u64 l_search, _u64 *indices,
+       float *distances, const _u64 beam_width, const _u32 io_limit,
+-      const bool use_reorder_data, const float use_ratio, QueryStats *stats) {
++      const bool use_reorder_data, const float use_ratio, QueryStats *stats) {//page_search
+     ThreadData<T> data = this->thread_data.pop();
+     while (data.scratch.sector_scratch == nullptr) {
+       this->thread_data.wait_for_push_notify();
+@@ -50,6 +91,14 @@ namespace diskann {
+       throw ANNException("Beamwidth can not be higher than MAX_N_SECTOR_READS",
+                          -1, __FUNCSIG__, __FILE__, __LINE__);
+ 
++    // Keep the explicit SSD queue-depth contract equal to the search beam.
++    // Each page-search round submits one bulk batch and drains it before the
++    // next round, so QD is bounded by this batch width.
++    const unsigned configured_qd = env_unsigned("DISKANN_QD", beam_width);
++    if (configured_qd != beam_width)
++      throw ANNException("DISKANN_QD must equal beam width", -1,
++                         __FUNCSIG__, __FILE__, __LINE__);
++
+     // copy query to thread specific aligned and allocated memory (for distance
+     // calculations we need aligned data)
+     float        query_norm = 0;
+@@ -193,6 +242,9 @@ namespace diskann {
+ 
+     unsigned num_ios = 0;
+     unsigned k = 0;
++    auto &page_batch_profiler = PageBatchProfiler::instance(SECTOR_LEN);
++    const uint64_t profile_query_id = env_unsigned("MARGO_PILOT_WARMUP", 0) ? (std::numeric_limits<uint64_t>::max)() : page_batch_profiler.begin_query();
++    uint32_t profile_round_id = 0;
+ 
+     // cleared every iteration
+     std::vector<unsigned> frontier;
+@@ -204,6 +256,64 @@ namespace diskann {
+     std::vector<std::pair<unsigned, std::pair<unsigned, unsigned *>>>
+         cached_nhoods;
+     cached_nhoods.reserve(2 * beam_width);
++    // All selected pages in original Top-W order. Cached entries already
++    // have a buffer; SSD entries are filled after their async reads complete.
++    std::vector<std::pair<unsigned, char *>> selected_page_nhoods;
++    selected_page_nhoods.reserve(beam_width);
++
++      const SSDTopologyConfig topology = SSDTopologyConfig::from_environment();
++      const bool slot_refill_enabled =
++          env_unsigned("DISKANN_PAGE_CACHE_SLOT_REFILL", 0) != 0;
++      const unsigned candidate_pool_multiplier = topology.enabled
++          ? std::max(1u, env_unsigned("DISKANN_RABFS_POOL_MULTIPLIER", 2))
++          : (slot_refill_enabled
++                 ? std::max(
++                       1u,
++                       env_unsigned("DISKANN_SLOT_REFILL_POOL_MULTIPLIER", 4))
++                 : 1);
++    const float candidate_resource_weight = topology.enabled
++        ? env_float("DISKANN_RABFS_RESOURCE_WEIGHT", 1.0f, 0.0f, 1000.0f)
++        : 0.0f;
++    diskann::RetryLimit::instance().verify_avoid(topology.enabled && candidate_resource_weight > 0.0f);
++    const float candidate_distance_epsilon = topology.enabled
++        ? env_float("DISKANN_RABFS_DISTANCE_EPSILON", 0.02f, 0.0f, 1.0f)
++        : 0.0f;
++    const uint64_t candidate_min_saving_ns =
++        topology.enabled
++            ? static_cast<uint64_t>(
++                  env_unsigned("DISKANN_RABFS_MIN_SAVING_US", 40)) *
++                  1000ULL
++            : 0;
++
++      struct CandidatePage {
++      unsigned marker;
++      unsigned id;
++      unsigned pid;
++      uint64_t offset;
++        SSDCompactResourceTag tag;
++        char *cached_page = nullptr;
++        bool prefetched = false;
++      };
++    const size_t max_candidate_pool = std::max<size_t>(
++        beam_width,
++        std::min<size_t>(
++            l_search,
++            static_cast<size_t>(beam_width) *
++                candidate_pool_multiplier));
++    std::vector<CandidatePage> candidate_pool;
++    candidate_pool.reserve(max_candidate_pool);
++    std::vector<unsigned> candidate_pool_pages;
++    candidate_pool_pages.reserve(max_candidate_pool);
++    std::vector<size_t> selected_candidates;
++    selected_candidates.reserve(beam_width);
++    std::vector<size_t> conflict_slots;
++    conflict_slots.reserve(beam_width);
++      std::vector<SSDCompactResourceTag> frontier_tags;
++      frontier_tags.reserve(beam_width);
++
++      // Query-private speculative pages. A refill read is never expanded early:
++      // it is only consumed if that page later enters the logical Top-W.
++      std::unordered_map<unsigned, std::vector<char>> refill_page_cache;
+ 
+     std::vector<unsigned> last_io_ids;
+     last_io_ids.reserve(2 * beam_width);
+@@ -217,58 +327,379 @@ namespace diskann {
+       frontier_nhoods.clear();
+       frontier_read_reqs.clear();
+       cached_nhoods.clear();
++      selected_page_nhoods.clear();
+       sector_scratch_idx = 0;
+-      // find new beam
++      std::vector<uint64_t> frontier_offsets;
++      frontier_offsets.reserve(beam_width);
++      frontier_tags.clear();
++      candidate_pool.clear();
++      candidate_pool_pages.clear();
++      selected_candidates.clear();
++      conflict_slots.clear();
++      const size_t initial_pool_limit = beam_width;
++      const size_t max_pool_limit = max_candidate_pool;
+       _u32 marker = k;
+-      _u32 num_seen = 0;
+ 
+-      // distribute cache and disk-read nodes
+-      while (marker < cur_list_size && frontier.size() < beam_width &&
+-             num_seen < beam_width) {
+-        const unsigned pid = id2page_[retset[marker].id];
+-        if (page_visited.find(pid) == page_visited.end() && retset[marker].flag) {
+-          num_seen++;
+-          auto iter = nhood_cache.find(retset[marker].id);
+-          if (iter != nhood_cache.end()) {
+-            cached_nhoods.push_back(
+-                std::make_pair(retset[marker].id, iter->second));
++      auto compact_tag = [&](unsigned pid, uint64_t offset) {
++        SSDCompactResourceTag tag;
++        if (topology_runtime_) tag = topology_runtime_->compact_tag_for_page(pid);
++        if (!tag.valid || !tag.authoritative || tag.transfer_pages != 1)
++          throw std::runtime_error("4 KiB logical reads require one authoritative NAND page");
++        return tag;
++      };
++
++      auto append_candidates = [&](size_t target, bool process_cached) {
++        while (marker < cur_list_size && candidate_pool.size() < target) {
++          const unsigned id = retset[marker].id;
++          const unsigned pid = id2page_[id];
++          if (page_visited.find(pid) == page_visited.end() &&
++              std::find(candidate_pool_pages.begin(),
++                        candidate_pool_pages.end(), pid) ==
++                  candidate_pool_pages.end() &&
++              retset[marker].flag) {
++            auto iter = nhood_cache.find(id);
++            if (iter != nhood_cache.end()) {
++              if (process_cached) {
++                cached_nhoods.push_back(std::make_pair(id, iter->second));
++                retset[marker].flag = false;
++                if (stats != nullptr) stats->n_cache_hits++;
++              }
++            } else {
++              const uint64_t offset =
++                  static_cast<uint64_t>(pid + 1) * SECTOR_LEN;
++                CandidatePage candidate{
++                    marker, id, pid, offset, SSDCompactResourceTag{}, nullptr,
++                    false};
++                if (pid < page_cache_pages_.size())
++                  candidate.cached_page = page_cache_pages_[pid];
++                if (candidate.cached_page == nullptr) {
++                  auto refill_iter = refill_page_cache.find(pid);
++                  if (refill_iter != refill_page_cache.end()) {
++                    candidate.cached_page = refill_iter->second.data();
++                    candidate.prefetched = true;
++                  }
++                }
++              if (topology.enabled)
++                candidate.tag = compact_tag(pid, offset);
++              candidate_pool.push_back(candidate);
++              candidate_pool_pages.push_back(pid);
++            }
++          }
++          ++marker;
++        }
++      };
++
++      // The first pass is identical to baseline page selection: gather only W
++      // distinct pages. It performs O(W) compact atomic-tag loads and allocates
++      // no footprint vectors.
++      append_candidates(initial_pool_limit, true);
++      const size_t selection_count =
++          std::min<size_t>(beam_width, candidate_pool.size());
++      for (size_t i = 0; i < selection_count; ++i)
++        selected_candidates.push_back(i);
++
++      for (const auto &candidate : candidate_pool) {
++        if (!candidate.tag.authoritative)
++          throw std::runtime_error("Pilot refuses predicted topology");
++      }
++      auto same_die = [&](size_t lhs, size_t rhs) {
++        const auto &a = candidate_pool[lhs].tag;
++        const auto &b = candidate_pool[rhs].tag;
++        return a.valid && b.valid && (a.die_mask & b.die_mask) != 0;
++      };
++
++      if (topology.enabled && candidate_resource_weight > 0.0f) {
++        for (size_t i = 0; i < selection_count; ++i) {
++          for (size_t prior = 0; prior < i; ++prior) {
++            if (same_die(i, prior)) {
++              conflict_slots.push_back(i);
++              break;
++            }
++          }
++        }
++      }
++
++      if (topology.enabled && stats != nullptr && selection_count > 0) {
++        if (conflict_slots.empty()) {
++          stats->rabfs_fast_path_batches++;
++        } else {
++          stats->rabfs_slow_path_batches++;
++        }
++      }
++
++      auto tag_wait_ns = [&](const SSDCompactResourceTag &tag) {
++        return topology_runtime_
++            ? topology_runtime_->compact_resource_wait_ns(tag)
++            : uint64_t{0};
++      };
++      auto tag_service_ns = [&](const SSDCompactResourceTag &tag) {
++        if (topology_runtime_)
++          return topology_runtime_->compact_service_ns(tag);
++        const uint64_t reads =
++            static_cast<uint64_t>(std::max<uint8_t>(1, tag.read_rounds)) *
++            80000ULL;
++        const uint64_t transfers =
++            static_cast<uint64_t>(
++                std::max<uint8_t>(1, tag.transfer_pages)) *
++            5000ULL;
++        return std::max(reads, transfers);
++      };
++
++      // Pilot method: keep non-conflicting original slots; replace each
++      // duplicate-die slot with the first compatible later candidate.
++      // Unselected candidates retain retset.flag and page_visited state.
++      if (!conflict_slots.empty()) {
++        append_candidates(max_pool_limit, false);
++        if (stats != nullptr) stats->rabfs_pool_expansions++;
++        // Multi-page overlap is not transitive. Earlier replacements can resolve
++        // an initially conflicting later slot, so re-evaluate current choices.
++        for (size_t slot=0; slot<selection_count; ++slot) {
++          uint32_t prior_dies=0;
++          for(size_t prior=0;prior<slot;++prior)
++            prior_dies |= candidate_pool[selected_candidates[prior]].tag.die_mask;
++          if(!compact_conflicts_with_prior(candidate_pool[selected_candidates[slot]].tag,prior_dies))
++            continue;
++          if(stats) { ++stats->conflict_slot_count; ++stats->rabfs_conflict_slots; }
++          const size_t old_index = selected_candidates[slot];
++          size_t replacement = candidate_pool.size();
++          diskann::SlotRetryBudget retry_budget;
++          for (size_t next = selection_count; next < candidate_pool.size(); ++next) {
++            if (!candidate_pool[next].tag.authoritative)
++              throw std::runtime_error("Pilot requires authoritative FEMU mapping");
++            if (std::find(selected_candidates.begin(), selected_candidates.end(),
++                          next) != selected_candidates.end()) continue;
++            if(!retry_budget.take()) break;
++            if(stats) ++stats->retry_count;
++            bool collision = !candidate_pool[next].tag.valid;
++            for (size_t other = 0; other < selection_count; ++other) {
++              if (other != slot && same_die(next, selected_candidates[other])) {
++                collision = true;
++                break;
++              }
++            }
++            if(stats && diskann::RetryProbeTrace::instance().enabled() && profile_query_id != (std::numeric_limits<uint64_t>::max)()) {
++              std::vector<unsigned> retry_others;
++              for(size_t j=0;j<selection_count;++j) if(j!=slot) retry_others.push_back(candidate_pool[selected_candidates[j]].pid);
++              diskann::RetryProbeTrace::instance().record(profile_query_id,profile_round_id,slot,candidate_pool[next].pid,!collision,retry_others,candidate_pool[next].id,retry_budget.probes());
++            }
++            if (!collision) { replacement = next; break; }
++          }
++          if (replacement < candidate_pool.size()) {
++            if(stats) ++stats->replacement_count;
++            selected_candidates[slot] = replacement;
++            if (stats != nullptr) stats->rabfs_candidate_substitutions++;
++          }
++          if(replacement == candidate_pool.size() && stats) ++stats->fallback_count;
++          retry_budget.finish(stats,profile_query_id,profile_round_id,slot,
++            candidate_pool[old_index].id,candidate_pool[old_index].pid,
++            candidate_pool[selected_candidates[slot]].id,candidate_pool[selected_candidates[slot]].pid,
++            replacement < candidate_pool.size());
++          if (const char *decision_path = std::getenv("MARGO_PILOT_DECISIONS")) {
++            if (profile_query_id != (std::numeric_limits<uint64_t>::max)()) {
++              if (FILE *f = std::fopen(decision_path, "a")) {
++                std::fprintf(f, "%llu,%u,%zu,%u,%u,%u,%u,%zu,%s,",
++                  static_cast<unsigned long long>(profile_query_id),
++                  profile_round_id, slot, candidate_pool[old_index].id,
++                  candidate_pool[old_index].pid,
++                  candidate_pool[selected_candidates[slot]].id,
++                  candidate_pool[selected_candidates[slot]].pid,
++                  candidate_pool.size(),
++                  replacement < candidate_pool.size() ? "replaced" :
++                                                       "no_compatible_candidate");
++                bool first=true;
++                for(size_t other=0;other<selection_count;++other) if(other!=slot) {
++                  std::fprintf(f,"%s%u",first?"":";",candidate_pool[selected_candidates[other]].pid);
++                  first=false;
++                }
++                std::fputc('\n',f);
++                std::fclose(f);
++              }
++            }
++          }
++        }
++      }
++
++        size_t logical_disk_count = 0;
++        for (const size_t candidate_index : selected_candidates) {
++          auto &candidate = candidate_pool[candidate_index];
++        if (count_visited_pages &&
++            candidate.pid < page_visit_counter_.size()) {
++#pragma omp atomic update
++          page_visit_counter_[candidate.pid] += 1;
++        }
++          selected_page_nhoods.emplace_back(candidate.id,
++                                               candidate.cached_page);
++          if (candidate.cached_page != nullptr) {
+             if (stats != nullptr) {
+-              stats->n_cache_hits++;
++              if (candidate.prefetched)
++                stats->slot_refill_prefetch_hits++;
++              else
++                stats->n_cache_hits++;
+             }
+           } else {
+-            frontier.push_back(retset[marker].id);
+-            page_visited.insert(pid);
++            frontier.push_back(candidate.id);
++            frontier_offsets.push_back(candidate.offset);
++            frontier_tags.push_back(candidate.tag);
++            ++logical_disk_count;
+           }
+-          retset[marker].flag = false;
++        page_visited.insert(candidate.pid);
++          retset[candidate.marker].flag = false;
+         }
+-        marker++;
++
++        // A permanent-cache or refill-cache hit frees a physical SSD slot.
++        // Fill only the read batch; do not mark, expand, or otherwise consume
++        // these later candidates until normal ANN order selects them.
++        if (slot_refill_enabled && logical_disk_count < beam_width) {
++          append_candidates(max_pool_limit, false);
++          for (size_t candidate_index = 0;
++               candidate_index < candidate_pool.size() &&
++               frontier.size() < beam_width;
++               ++candidate_index) {
++            if (std::find(selected_candidates.begin(),
++                          selected_candidates.end(), candidate_index) !=
++                selected_candidates.end())
++              continue;
++            auto &candidate = candidate_pool[candidate_index];
++            if (candidate.cached_page != nullptr) continue;
++            frontier.push_back(candidate.id);
++            frontier_offsets.push_back(candidate.offset);
++            frontier_tags.push_back(candidate.tag);
++          }
++          if (stats != nullptr && frontier.size() > logical_disk_count) {
++            stats->slot_refill_batches++;
++            stats->slot_refill_ios += static_cast<unsigned>(
++                frontier.size() - logical_disk_count);
++          }
++        }
++
++      if (topology.enabled && stats != nullptr) {
++        stats->rabfs_pool_candidates +=
++            static_cast<unsigned>(candidate_pool.size());
+       }
+ 
+-      // read nhoods of frontier ids
++      // Submit exactly one bulk request containing the selected W pages.
++      // There is no per-query QD throttle or completion-driven refill.
+       if (!frontier.empty()) {
+-        if (stats != nullptr)
+-          stats->n_hops++;
+-        for (_u64 i = 0; i < frontier.size(); i++) {
+-          auto                    id = frontier[i];
++        std::vector<uint32_t> submitted_pages;
++        submitted_pages.reserve(frontier_offsets.size());
++        for (const auto offset : frontier_offsets) {
++          submitted_pages.push_back(
++              static_cast<uint32_t>(offset / SECTOR_LEN));
++        }
++        const uint32_t batch_id = profile_round_id++;
++        page_batch_profiler.record(profile_query_id, batch_id,
++                                   static_cast<uint32_t>(beam_width),
++                                   static_cast<uint32_t>(submitted_pages.size()),
++                                   submitted_pages);
++        if (const char *trace_path =
++                std::getenv("MARGO_CONFLICT_TRACE")) {
++          if (profile_query_id != (std::numeric_limits<uint64_t>::max)()) {
++          static std::mutex conflict_trace_mutex;
++          std::lock_guard<std::mutex> trace_guard(conflict_trace_mutex);
++          if (FILE *trace = std::fopen(trace_path, "a")) {
++            for (size_t request_index = 0; request_index < frontier.size();
++                 ++request_index) {
++              const unsigned node_id = frontier[request_index];
++              const unsigned page_id = id2page_[node_id];
++              const auto footprint = topology_runtime_
++                                         ? topology_runtime_->footprint_for_page(
++                                               page_id)
++                                         : SSDRequestFootprint{};
++              if (footprint.pages.empty()) {
++                std::fprintf(trace, "%llu,%u,%u,%zu,%u,%u,0,0,0,0,0,0,0,0\n",
++                             static_cast<unsigned long long>(profile_query_id),
++                             batch_id, static_cast<unsigned>(beam_width),
++                             frontier.size(), node_id, page_id);
++                continue;
++              }
++              for (size_t physical_index = 0;
++                   physical_index < footprint.pages.size(); ++physical_index) {
++                const auto &page = footprint.pages[physical_index];
++                std::fprintf(
++                    trace,
++                    "%llu,%u,%u,%zu,%u,%u,%zu,%llu,%llu,%u,%u,%u,%u,%u\n",
++                    static_cast<unsigned long long>(profile_query_id),
++                    batch_id, static_cast<unsigned>(beam_width),
++                    frontier.size(), node_id, page_id, physical_index,
++                    static_cast<unsigned long long>(page.lpn),
++                    static_cast<unsigned long long>(page.ppa),
++                    static_cast<unsigned>(page.channel),
++                    static_cast<unsigned>(page.die),
++                    static_cast<unsigned>(page.plane), page.valid ? 1u : 0u,
++                    footprint.authoritative ? 1u : 0u);
++              }
++            }
++            std::fclose(trace);
++          }
++          }
++        }
++        if (stats != nullptr) stats->n_hops++;
++        frontier_nhoods.reserve(frontier.size());
++        frontier_read_reqs.reserve(frontier.size());
++          if (stats != nullptr) {
++            stats->slot_refill_disk_batches++;
++            stats->slot_refill_disk_width_sum +=
++                static_cast<unsigned>(frontier.size());
++            stats->slot_refill_logical_disk_ios +=
++                static_cast<unsigned>(logical_disk_count);
++          }
++          for (size_t i = 0; i < frontier.size(); ++i) {
+           std::pair<_u32, char *> fnhood;
+-          fnhood.first = id;
++          fnhood.first = frontier[i];
+           fnhood.second = sector_scratch + sector_scratch_idx * SECTOR_LEN;
+-          sector_scratch_idx++;
++          ++sector_scratch_idx;
+           frontier_nhoods.push_back(fnhood);
+           frontier_read_reqs.emplace_back(
+-              (static_cast<_u64>(id2page_[id]+1)) * SECTOR_LEN, SECTOR_LEN,
+-              fnhood.second);
+-          if (stats != nullptr) {
+-            stats->n_4k++;
+-            stats->n_ios++;
++              frontier_offsets[i], SECTOR_LEN, fnhood.second);
++            if (stats != nullptr) {
++              stats->n_4k++;
++              stats->n_ios++;
++            }
++            if (i < logical_disk_count) ++num_ios;
++        }
++
++        if (topology.enabled && stats != nullptr) {
++          std::vector<uint16_t> unique_dies;
++          unique_dies.reserve(frontier_tags.size());
++          unsigned channel_overlap_pairs = 0;
++          unsigned die_overlap_pairs = 0;
++          bool batch_authoritative = !frontier_tags.empty();
++          for (size_t i = 0; i < frontier_tags.size(); ++i) {
++            const auto &tag = frontier_tags[i];
++            batch_authoritative =
++                batch_authoritative && tag.authoritative;
++            stats->rabfs_footprint_pages += tag.transfer_pages;
++            for(unsigned d=0;d<32;++d)
++              if(tag.valid && (tag.die_mask & (uint32_t{1}<<d)) &&
++                 std::find(unique_dies.begin(),unique_dies.end(),d)==unique_dies.end())
++                unique_dies.push_back(d);
++            for (size_t prior = 0; prior < i; ++prior) {
++              if (!tag.valid || !frontier_tags[prior].valid) continue;
++              if ((tag.channel_mask & frontier_tags[prior].channel_mask) != 0)
++                ++channel_overlap_pairs;
++              if ((tag.die_mask & frontier_tags[prior].die_mask) != 0)
++                ++die_overlap_pairs;
++            }
+           }
+-          num_ios++;
++          stats->rabfs_batches++;
++          stats->rabfs_unique_resources +=
++              static_cast<unsigned>(unique_dies.size());
++          stats->rabfs_channel_overlap_pairs += channel_overlap_pairs;
++          stats->rabfs_die_overlap_pairs += die_overlap_pairs;
++          stats->rabfs_resource_collisions += die_overlap_pairs;
++          if (batch_authoritative)
++            stats->rabfs_authoritative_batches++;
+         }
++
+         n_ops = reader->submit_reqs(frontier_read_reqs, ctx);
++        if (stats != nullptr) {
++          stats->rabfs_admission_waves++;
++          stats->rabfs_io_submissions++;
++        }
+         if (this->count_visited_nodes) {
+ #pragma omp critical
+           {
+-            auto &cnt = this->node_visit_counter[retset[marker].id].second;
++            auto &cnt = this->node_visit_counter[frontier.front()].second;
+             ++cnt;
+           }
+         }
+@@ -319,25 +750,43 @@ namespace diskann {
+         compute_and_push_nbrs(node_buf, nk);
+       }
+ 
+-      // get last submitted io results, blocking
+-      if (!frontier.empty()) {
+-        reader->get_events(ctx, n_ops);
+-      }
++      // Drain the single W-sized bulk submission.
++      if (!frontier.empty()) { reader->get_events(ctx, n_ops); batchmetrics::completed(frontier_read_reqs); }
+ 
+-      // compute only the desired vectors in the pages - one for each page
+-      // postpone remaining vectors to the next round
+-      for (auto &frontier_nhood : frontier_nhoods) {
+-        char *sector_buf = frontier_nhood.second;
+-        unsigned pid = id2page_[frontier_nhood.first];
+-        memcpy(last_pages.data() + last_io_ids.size() * SECTOR_LEN, sector_buf, SECTOR_LEN);
+-        last_io_ids.emplace_back(frontier_nhood.first);
++      // Reattach SSD buffers to the original Top-W order, then process all
++      // anchors identically. This preserves baseline search semantics.
++        size_t disk_buffer_index = 0;
++        for (auto &selected_nhood : selected_page_nhoods) {
++          if (selected_nhood.second == nullptr) {
++            selected_nhood.second =
++                frontier_nhoods[disk_buffer_index++].second;
++          }
++        }
+ 
++        // Preserve completed refill reads in query-private memory. The buffers
++        // above are scratch space and will be reused by the next iteration.
++        for (size_t i = logical_disk_count; i < frontier.size(); ++i) {
++          const unsigned pid = id2page_[frontier[i]];
++          auto inserted = refill_page_cache.emplace(
++              pid, std::vector<char>(SECTOR_LEN));
++          memcpy(inserted.first->second.data(), frontier_nhoods[i].second,
++                 SECTOR_LEN);
++        }
++      for (auto &selected_nhood : selected_page_nhoods) {
++        const char *sector_buf = selected_nhood.second;
++        const unsigned anchor_id = selected_nhood.first;
++        const unsigned pid = id2page_[anchor_id];
++        char *private_page =
++            last_pages.data() + last_io_ids.size() * SECTOR_LEN;
++        memcpy(private_page, sector_buf, SECTOR_LEN);
++        last_io_ids.emplace_back(anchor_id);
+         for (unsigned j = 0; j < gp_layout_[pid].size(); ++j) {
+-          unsigned id = gp_layout_[pid][j];
+-          if (id == frontier_nhood.first) {
+-            char *node_buf = sector_buf + j * max_node_len;
++          const unsigned id = gp_layout_[pid][j];
++          if (id == anchor_id) {
++            char *node_buf = private_page + j * max_node_len;
+             compute_extact_dists_and_push(node_buf, id);
+             compute_and_push_nbrs(node_buf, nk);
++            break;
+           }
+         }
+       }
+@@ -384,9 +833,16 @@ namespace diskann {
+     this->thread_data.push(data);
+     this->thread_data.push_notify_all();
+ 
+-    if (stats != nullptr) {
+-      stats->total_us = (double) query_timer.elapsed();
+-    }
++      if (stats != nullptr) {
++        const unsigned consumed_refills = stats->slot_refill_prefetch_hits;
++        stats->slot_refill_unused_pages +=
++            static_cast<unsigned>(refill_page_cache.size()) > consumed_refills
++                ? static_cast<unsigned>(refill_page_cache.size()) -
++                      consumed_refills
++                : 0;
++        stats->n_nodes = static_cast<unsigned>(full_retset.size());
++        stats->total_us = (double) query_timer.elapsed();
++      }
+   }
+ 
+   template<typename T>
+@@ -768,13 +1224,12 @@ namespace diskann {
+ 
+     auto compute_extact_dists_and_push = [&](const char* node_buf, const unsigned id) -> float {
+       float *node_fp_coords_copy = (float*) data_buf;
+-      uint8_t* node_sq_data = (uint8_t*)node_buf;
+-      /* memcpy(node_fp_coords_copy, node_buf, disk_bytes_per_point); */
++      uint16_t* node_sq_data = (uint16_t*)node_buf;
+       for(uint32_t i = 0; i < aligned_dim; i+=8){
+-        __m128i sq_vec = _mm_loadl_epi64((__m128i*) (node_sq_data + i));
++        __m128i sq_vec = _mm_loadu_si128((__m128i*) (node_sq_data + i));
+         __m256 frac_vec = _mm256_load_ps(this->frac + i);
+         __m256 min_vec = _mm256_load_ps(this->mins + i);
+-        __m256i sq_vec_i = _mm256_cvtepu8_epi32(sq_vec);
++        __m256i sq_vec_i = _mm256_cvtepu16_epi32(sq_vec);
+         __m256 sq_vec_f = _mm256_cvtepi32_ps(sq_vec_i);
+         sq_vec_f = _mm256_mul_ps(sq_vec_f, frac_vec);
+         sq_vec_f = _mm256_add_ps(sq_vec_f, min_vec);
+@@ -855,7 +1310,11 @@ namespace diskann {
+ 
+     std::vector<unsigned> last_io_ids;
+     last_io_ids.reserve(2 * beam_width);
+-    std::vector<char> last_pages(SECTOR_LEN * beam_width * 2);
++    std::vector<uint64_t> last_io_sector_counts;  // sectors per partition
++    last_io_sector_counts.reserve(2 * beam_width);
++    // Allocate enough space for multi-sector partitions
++    const unsigned MAX_SECTORS_PER_PARTITION = 16;
++    std::vector<char> last_pages(SECTOR_LEN * beam_width * 2 * MAX_SECTORS_PER_PARTITION);
+     int n_ops = 0;
+ 
+     while (k < cur_list_size && num_ios < io_limit) {
+@@ -898,16 +1357,22 @@ namespace diskann {
+           stats->n_hops++;
+         for (_u64 i = 0; i < frontier.size(); i++) {
+           auto                    id = frontier[i];
++          unsigned pid = id2page_[id];
++          uint64_t sectors_needed = page_sector_counts_[pid];
+           std::pair<_u32, char *> fnhood;
+           fnhood.first = id;
+           fnhood.second = sector_scratch + sector_scratch_idx * SECTOR_LEN;
+-          sector_scratch_idx++;
++          sector_scratch_idx += sectors_needed;
+           frontier_nhoods.push_back(fnhood);
+-          frontier_read_reqs.emplace_back(
+-              (static_cast<_u64>(id2page_[id]+1)) * SECTOR_LEN, SECTOR_LEN,
+-              fnhood.second);
++          // Submit read requests for all sectors of this partition
++          uint64_t offset = page_sector_offsets_[pid];
++          for (uint64_t s = 0; s < sectors_needed; s++) {
++            frontier_read_reqs.emplace_back(
++                offset + s * SECTOR_LEN, SECTOR_LEN,
++                fnhood.second + s * SECTOR_LEN);
++          }
+           if (stats != nullptr) {
+-            stats->n_4k++;
++            stats->n_4k += sectors_needed;
+             stats->n_ios++;
+           }
+           num_ios++;
+@@ -923,9 +1388,12 @@ namespace diskann {
+       }
+ 
+       // compute remaining nodes in the pages that are fetched in the previous round
++      uint64_t last_page_offset = 0;
+       for (size_t i = 0; i < last_io_ids.size(); ++i) {
+         const unsigned last_io_id = last_io_ids[i];
+-        char    *sector_buf = last_pages.data() + i * SECTOR_LEN;
++        char    *sector_buf = last_pages.data() + last_page_offset;
++        uint64_t sectors_used = last_io_sector_counts[i];
++        last_page_offset += sectors_used * SECTOR_LEN;
+         const unsigned pid = id2page_[last_io_id];
+         const unsigned p_size = gp_layout_[pid].size();
+         // minus one for the vector that is computed previously
+@@ -951,6 +1419,7 @@ namespace diskann {
+         }
+       }
+       last_io_ids.clear();
++      last_io_sector_counts.clear();
+ 
+       // process cached nhoods
+       for (auto &cached_nhood : cached_nhoods) {
+@@ -977,8 +1446,15 @@ namespace diskann {
+       for (auto &frontier_nhood : frontier_nhoods) {
+         char *sector_buf = frontier_nhood.second;
+         unsigned pid = id2page_[frontier_nhood.first];
+-        memcpy(last_pages.data() + last_io_ids.size() * SECTOR_LEN, sector_buf, SECTOR_LEN);
++        uint64_t sectors_needed = page_sector_counts_[pid];
++        // Copy all sectors to last_pages for deferred processing
++        uint64_t last_offset = 0;
++        for (size_t li = 0; li < last_io_ids.size(); li++) {
++          last_offset += last_io_sector_counts[li];
++        }
++        memcpy(last_pages.data() + last_offset * SECTOR_LEN, sector_buf, sectors_needed * SECTOR_LEN);
+         last_io_ids.emplace_back(frontier_nhood.first);
++        last_io_sector_counts.push_back(sectors_needed);
+ 
+         for (unsigned j = 0; j < gp_layout_[pid].size(); ++j) {
+           unsigned id = gp_layout_[pid][j];
+diff --git a/src/pq_flash_index.cpp b/src/pq_flash_index.cpp
+index adc6d8b..2af33d9 100644
+--- a/src/pq_flash_index.cpp
++++ b/src/pq_flash_index.cpp
+@@ -5,6 +5,7 @@
+ #include "pq_flash_index.h"
+ #include <malloc.h>
+ #include "percentile_stats.h"
++#include "page_batch_profiler.h"
+ 
+ #include <omp.h>
+ #include <atomic>
+@@ -12,7 +13,9 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <iterator>
++#include <fstream>
+ #include <limits>
++#include <numeric>
+ #include <thread>
+ #include "distance.h"
+ #include "exceptions.h"
+@@ -62,6 +65,7 @@ namespace diskann {
+ 
+   template<typename T>
+   PQFlashIndex<T>::~PQFlashIndex() {
++    if (topology_runtime_) topology_runtime_->stop();
+ #ifndef EXEC_ENV_OLS
+     if (data != nullptr) {
+       delete[] data;
+@@ -75,6 +79,9 @@ namespace diskann {
+       delete[] nhood_cache_buf;
+       diskann::aligned_free(coord_cache_buf);
+     }
++    if (page_cache_buf != nullptr) {
++      diskann::aligned_free(page_cache_buf);
++    }
+ 
+     if (load_flag) {
+       this->destroy_thread_data();
+@@ -248,6 +255,51 @@ namespace diskann {
+     diskann::cout << "..done." << std::endl;
+   }
+ 
++  template<typename T>
++  void PQFlashIndex<T>::load_page_cache_list(
++      const std::vector<uint32_t> &page_list) {
++    if (!use_page_search_ || page_list.empty()) return;
++    if (page_cache_buf != nullptr)
++      throw ANNException("Page cache already loaded", -1, __FUNCSIG__,
++                         __FILE__, __LINE__);
++
++    ThreadData<T> this_thread_data = this->thread_data.pop();
++    while (this_thread_data.scratch.sector_scratch == nullptr) {
++      this->thread_data.wait_for_push_notify();
++      this_thread_data = this->thread_data.pop();
++    }
++    IOContext &ctx = this_thread_data.ctx;
++
++    const size_t cache_bytes = page_list.size() * SECTOR_LEN;
++    diskann::alloc_aligned((void **)&page_cache_buf, cache_bytes, SECTOR_LEN);
++    memset(page_cache_buf, 0, cache_bytes);
++    page_cache_pages_.assign(gp_layout_.size(), nullptr);
++
++    const size_t block_size = 32;
++    for (size_t begin = 0; begin < page_list.size(); begin += block_size) {
++      const size_t end = std::min(page_list.size(), begin + block_size);
++      std::vector<AlignedRead> read_reqs;
++      read_reqs.reserve(end - begin);
++      for (size_t i = begin; i < end; ++i) {
++        const uint32_t pid = page_list[i];
++        if (pid >= gp_layout_.size())
++          throw ANNException("Page cache id out of range", -1, __FUNCSIG__,
++                             __FILE__, __LINE__);
++        char *dst = page_cache_buf + i * SECTOR_LEN;
++        read_reqs.emplace_back((static_cast<_u64>(pid) + 1) * SECTOR_LEN,
++                               SECTOR_LEN, dst);
++      }
++      reader->read(read_reqs, ctx);
++      for (size_t i = begin; i < end; ++i)
++        page_cache_pages_[page_list[i]] = page_cache_buf + i * SECTOR_LEN;
++    }
++
++    this->thread_data.push(this_thread_data);
++    this->thread_data.push_notify_all();
++    diskann::cout << "Loaded page-hotset cache: pages=" << page_list.size()
++                  << " bytes=" << cache_bytes << std::endl;
++  }
++
+ #ifdef EXEC_ENV_OLS
+   template<typename T>
+   void PQFlashIndex<T>::generate_cache_list_from_sample_queries(
+@@ -335,6 +387,76 @@ namespace diskann {
+     diskann::aligned_free(samples);
+   }
+ 
++#ifndef EXEC_ENV_OLS
++  template<typename T>
++  void PQFlashIndex<T>::generate_page_cache_list_from_sample_queries(
++      std::string sample_bin, _u64 l_search, _u64 beamwidth,
++      _u64 node_equivalent_budget, uint32_t nthreads,
++      std::vector<uint32_t> &page_list, const _u32 mem_L) {
++    if (!use_page_search_ || node_equivalent_budget == 0) {
++      page_list.clear();
++      return;
++    }
++
++    _u64 sample_num, sample_dim, sample_aligned_dim;
++    T *samples = nullptr;
++    if (!file_exists(sample_bin)) {
++      diskann::cerr << "Sample bin file not found. Not generating page cache."
++                    << std::endl;
++      page_list.clear();
++      return;
++    }
++    diskann::load_aligned_bin<T>(sample_bin, samples, sample_num, sample_dim,
++                                 sample_aligned_dim);
++
++    page_visit_counter_.assign(gp_layout_.size(), 0);
++    count_visited_pages = true;
++    std::vector<uint64_t> tmp_result_ids(sample_num, 0);
++    std::vector<float> tmp_result_dists(sample_num, 0);
++
++#pragma omp parallel for schedule(dynamic, 1) num_threads(nthreads)
++    for (_s64 i = 0; i < static_cast<_s64>(sample_num); ++i) {
++      page_search(samples + i * sample_aligned_dim, 1, mem_L, l_search,
++                  tmp_result_ids.data() + i, tmp_result_dists.data() + i,
++                  beamwidth, std::numeric_limits<_u32>::max(), false, 1,
++                  nullptr);
++    }
++    count_visited_pages = false;
++
++    std::vector<uint32_t> ranked_pages(gp_layout_.size());
++    std::iota(ranked_pages.begin(), ranked_pages.end(), 0);
++    std::sort(ranked_pages.begin(), ranked_pages.end(),
++              [this](uint32_t lhs, uint32_t rhs) {
++                if (page_visit_counter_[lhs] != page_visit_counter_[rhs])
++                  return page_visit_counter_[lhs] >
++                         page_visit_counter_[rhs];
++                return lhs < rhs;
++              });
++
++    const uint64_t budget_bytes =
++        node_equivalent_budget * static_cast<uint64_t>(max_node_len);
++    const size_t max_pages = static_cast<size_t>(budget_bytes / SECTOR_LEN);
++    page_list.clear();
++    page_list.reserve(std::min(max_pages, ranked_pages.size()));
++    uint64_t covered_visits = 0;
++    for (const uint32_t pid : ranked_pages) {
++      if (page_list.size() >= max_pages || page_visit_counter_[pid] == 0)
++        break;
++      page_list.push_back(pid);
++      covered_visits += page_visit_counter_[pid];
++    }
++
++    diskann::cout << "Page-hotset selection: node_equivalent_budget="
++                  << node_equivalent_budget
++                  << " budget_bytes=" << budget_bytes
++                  << " selected_pages=" << page_list.size()
++                  << " cache_bytes=" << page_list.size() * SECTOR_LEN
++                  << " covered_sample_visits=" << covered_visits << std::endl;
++    diskann::aligned_free(samples);
++  }
++
++#endif
++
+   template<typename T>
+   void PQFlashIndex<T>::cache_bfs_levels(_u64 num_nodes_to_cache,
+                                          std::vector<uint32_t> &node_list) {
+@@ -598,7 +720,7 @@ namespace diskann {
+     // inner product without PQ
+     this->disk_bytes_per_point = this->data_dim * sizeof(T);
+     if(use_sq_){
+-      this->disk_bytes_per_point = this->data_dim * sizeof(uint8_t);
++      this->disk_bytes_per_point = this->data_dim * sizeof(uint16_t);
+       std::cout << "disk bytes per point "<<this->disk_bytes_per_point << std::endl;
+     }
+     this->aligned_dim = ROUND_UP(pq_file_dim, 8);
+@@ -757,7 +879,7 @@ namespace diskann {
+     max_min_reader.read((char*)maxs, max_min_dims/2 * sizeof(float));
+     max_min_reader.read((char*)mins, max_min_dims/2 * sizeof(float));
+     for(uint32_t i=0; i < max_min_dims/2; i++){
+-      this->frac[i] = (maxs[i] - this->mins[i]) / std::numeric_limits<uint8_t>::max();
++      this->frac[i] = (maxs[i] - this->mins[i]) / std::numeric_limits<int16_t>::max();
+     }
+     for(uint32_t i=max_min_dims/2; i<aligned_dim; i++){
+       this->frac[i] = 0;
+@@ -772,6 +894,48 @@ namespace diskann {
+     this->setup_thread_data(num_threads);
+     this->max_nthreads = num_threads;
+ 
++    const SSDTopologyConfig topology = SSDTopologyConfig::from_environment();
++    const char *real_topology = std::getenv("DISKANN_RABFS_REAL_TOPOLOGY");
++    const bool enable_real_topology = topology.enabled &&
++        (real_topology == nullptr || std::string(real_topology) != "0");
++    if (enable_real_topology) {
++      const size_t request_count =
++          (use_page_search_ && !id2page_.empty())
++              ? gp_layout_.size()
++              : static_cast<size_t>((num_points + nnodes_per_sector - 1) /
++                                    nnodes_per_sector);
++      std::vector<uint64_t> request_offsets(request_count);
++      for (size_t pid = 0; pid < request_offsets.size(); ++pid) {
++        request_offsets[pid] = (static_cast<uint64_t>(pid) + 1) * SECTOR_LEN;
++      }
++      topology_runtime_ = std::make_unique<SSDTopologyRuntime>();
++      if (!topology_runtime_->initialize(index_fname, request_offsets,
++                                         SECTOR_LEN, topology)) {
++        diskann::cerr << "Falling back to predicted SSD topology tags."
++                      << std::endl;
++      } else {
++        const char *dump_path = std::getenv("DISKANN_TOPOLOGY_DUMP_CSV");
++        if (dump_path != nullptr && *dump_path != '\0') {
++          std::ofstream dump(dump_path);
++          dump << "index_page_id,file_sector_no,file_offset,lpn,ppa,channel,die,plane,block,nand_page,valid,authoritative\n";
++          for (uint32_t pid = 0; pid < request_offsets.size(); ++pid) {
++            const auto footprint = topology_runtime_->footprint_for_page(pid);
++            for (const auto &page : footprint.pages) {
++              dump << pid << ',' << (static_cast<uint64_t>(pid) + 1) << ','
++                   << request_offsets[pid] << ',' << page.lpn << ',' << page.ppa
++                   << ',' << page.channel << ',' << page.die << ',' << page.plane
++                   << ',' << page.block << ',' << page.page << ','
++                   << (page.valid ? 1 : 0) << ','
++                   << (footprint.authoritative ? 1 : 0) << '\n';
++            }
++          }
++          diskann::cerr << "Dumped authoritative FEMU page topology: "
++                        << dump_path << " pages=" << request_offsets.size()
++                        << std::endl;
++        }
++      }
++    }
++
+ #endif
+ 
+ #ifdef EXEC_ENV_OLS
+@@ -882,7 +1046,7 @@ namespace diskann {
+   void PQFlashIndex<T>::cached_beam_search(
+       const T *query1, const _u64 k_search, const _u64 l_search, _u64 *indices,
+       float *distances, const _u64 beam_width, const _u32 io_limit,
+-      const bool use_reorder_data, QueryStats *stats, const _u32 mem_L) {
++      const bool use_reorder_data, QueryStats *stats, const _u32 mem_L) {//beam_search_implement
+     ThreadData<T> data = this->thread_data.pop();
+     while (data.scratch.sector_scratch == nullptr) {
+       this->thread_data.wait_for_push_notify();
+@@ -994,6 +1158,9 @@ namespace diskann {
+     unsigned hops = 0;
+     unsigned num_ios = 0;
+     unsigned k = 0;
++    auto &page_batch_profiler = PageBatchProfiler::instance(SECTOR_LEN);
++    const uint64_t profile_query_id = page_batch_profiler.begin_query();
++    uint32_t profile_round_id = 0;
+ 
+     // cleared every iteration
+     std::vector<unsigned> frontier;
+@@ -1052,6 +1219,15 @@ namespace diskann {
+ 
+       // read nhoods of frontier ids
+       if (!frontier.empty()) {
++        std::vector<uint32_t> submitted_pages;
++        submitted_pages.reserve(frontier.size());
++        for (const auto id : frontier) {
++          submitted_pages.push_back(
++              static_cast<uint32_t>(NODE_SECTOR_NO((size_t) id)));
++        }
++        page_batch_profiler.record(profile_query_id, profile_round_id++,
++                                   static_cast<uint32_t>(beam_width), num_seen,
++                                   submitted_pages);
+         if (stats != nullptr)
+           stats->n_hops++;
+         for (_u64 i = 0; i < frontier.size(); i++) {
+@@ -1062,11 +1238,12 @@ namespace diskann {
+           sector_scratch_idx++;
+           frontier_nhoods.push_back(fnhood);
+           frontier_read_reqs.emplace_back(
+-              NODE_SECTOR_NO(((size_t) id)) * SECTOR_LEN, SECTOR_LEN,
+-              fnhood.second);
++              NODE_SECTOR_NO(((size_t) id)) * SECTOR_LEN, // 读取偏移（按SECTOR_LEN对齐）
++              SECTOR_LEN,// 一次IO读取的大小！！！
++              fnhood.second);// 读取到的目标缓冲区
+           if (stats != nullptr) {
+-            stats->n_4k++;
+-            stats->n_ios++;
++            stats->n_4k++;// 统计4K IO次数
++            stats->n_ios++;// 统计总IO次数
+           }
+           num_ios++;
+         }
+@@ -1306,6 +1483,7 @@ namespace diskann {
+     // std::cout << num_ios << " " <<stats << std::endl;
+ 
+     if (stats != nullptr) {
++      stats->n_nodes = static_cast<unsigned>(full_retset.size());
+       stats->total_us = (double) query_timer.elapsed();
+     }
+   }
+diff --git a/src/ssd_topology_runtime.cpp b/src/ssd_topology_runtime.cpp
+new file mode 100644
+index 0000000..1996c84
+--- /dev/null
++++ b/src/ssd_topology_runtime.cpp
+@@ -0,0 +1,780 @@
++#include "ssd_topology_runtime.h"
++
++#include <algorithm>
++#include <cerrno>
++#include <chrono>
++#include <cstring>
++#include <cstdlib>
++#include <iostream>
++#include <fstream>
++#include <limits>
++#include <set>
++#include <sstream>
++
++#ifndef _WINDOWS
++#include <fcntl.h>
++#include <linux/fiemap.h>
++#include <linux/fs.h>
++#include <linux/nvme_ioctl.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <unistd.h>
++#endif
++
++namespace diskann {
++
++namespace {
++constexpr uint8_t kFemuAdminOpcode = 0xe6;
++constexpr uint32_t kQueryInfo = 9;
++constexpr uint32_t kQueryMap = 10;
++constexpr uint32_t kQueryDeltas = 11;
++constexpr uint32_t kQueryResourceState = 12;
++constexpr uint32_t kMapBatchRecords = 1024;
++constexpr uint32_t kDeltaBatchRecords = 4096;
++
++uint32_t env_u32(const char *name, uint32_t fallback, uint32_t minimum,
++                 uint32_t maximum) {
++  const char *raw = std::getenv(name);
++  if (raw == nullptr || *raw == '\0') return fallback;
++  char *end = nullptr;
++  unsigned long value = std::strtoul(raw, &end, 10);
++  if (end == raw || *end != '\0') return fallback;
++  value = std::max<unsigned long>(minimum,
++                                  std::min<unsigned long>(maximum, value));
++  return static_cast<uint32_t>(value);
++}
++
++bool parse_u64(const char *raw, uint64_t &value) {
++  if (raw == nullptr || *raw == '\0') return false;
++  char *end = nullptr;
++  errno = 0;
++  const unsigned long long parsed = std::strtoull(raw, &end, 10);
++  if (errno != 0 || end == raw || *end != '\0') return false;
++  value = static_cast<uint64_t>(parsed);
++  return true;
++}
++
++bool valid_header(uint32_t magic, uint16_t version) {
++  return magic == FEMU_TOPOLOGY_ABI_MAGIC &&
++         version == FEMU_TOPOLOGY_ABI_VERSION;
++}
++}  // namespace
++
++SSDTopologyRuntime::SSDTopologyRuntime() = default;
++
++SSDTopologyRuntime::~SSDTopologyRuntime() { stop(); }
++
++void SSDTopologyRuntime::stop() {
++  stopping_.store(true);
++  if (refresh_thread_.joinable()) refresh_thread_.join();
++#ifndef _WINDOWS
++  if (controller_fd_ >= 0) ::close(controller_fd_);
++  if (index_fd_ >= 0) ::close(index_fd_);
++#endif
++  controller_fd_ = -1;
++  index_fd_ = -1;
++}
++
++bool SSDTopologyRuntime::open_devices() {
++#ifdef _WINDOWS
++  return false;
++#else
++  const char *controller = std::getenv("DISKANN_FEMU_CONTROLLER");
++  controller_path_ = controller != nullptr ? controller : "/dev/nvme0";
++  controller_fd_ = ::open(controller_path_.c_str(), O_RDONLY | O_CLOEXEC);
++  if (controller_fd_ < 0) {
++    std::cerr << "Real SSD topology disabled: cannot open " << controller_path_
++              << ": " << std::strerror(errno) << std::endl;
++    return false;
++  }
++  index_fd_ = ::open(index_path_.c_str(), O_RDONLY | O_CLOEXEC);
++  if (index_fd_ < 0) {
++    std::cerr << "Real SSD topology disabled: cannot open index for FIEMAP: "
++              << std::strerror(errno) << std::endl;
++    return false;
++  }
++  return true;
++#endif
++}
++
++bool SSDTopologyRuntime::query_info(FEMUTopologyInfo &info) const {
++#ifdef _WINDOWS
++  (void)info;
++  return false;
++#else
++  std::memset(&info, 0, sizeof(info));
++  nvme_admin_cmd cmd{};
++  cmd.opcode = kFemuAdminOpcode;
++  cmd.addr = reinterpret_cast<uint64_t>(&info);
++  cmd.data_len = sizeof(info);
++  cmd.cdw10 = kQueryInfo;
++  cmd.timeout_ms = 1000;
++  return ::ioctl(controller_fd_, NVME_IOCTL_ADMIN_CMD, &cmd) == 0 &&
++         valid_header(info.magic, info.version);
++#endif
++}
++
++bool SSDTopologyRuntime::query_map_range(
++    uint64_t start_lpn, uint32_t count,
++    std::vector<FEMUTopologyMapRecord> &records, uint64_t &epoch) const {
++#ifdef _WINDOWS
++  (void)start_lpn; (void)count; (void)records; (void)epoch;
++  return false;
++#else
++  const size_t bytes = sizeof(FEMUTopologyMapHeader) +
++                       static_cast<size_t>(count) * sizeof(FEMUTopologyMapRecord);
++  std::vector<uint8_t> buffer(bytes, 0);
++  nvme_admin_cmd cmd{};
++  cmd.opcode = kFemuAdminOpcode;
++  cmd.addr = reinterpret_cast<uint64_t>(buffer.data());
++  cmd.data_len = static_cast<uint32_t>(bytes);
++  cmd.cdw10 = kQueryMap;
++  cmd.cdw12 = static_cast<uint32_t>(start_lpn);
++  cmd.cdw13 = static_cast<uint32_t>(start_lpn >> 32);
++  cmd.cdw14 = count;
++  cmd.timeout_ms = 2000;
++  if (::ioctl(controller_fd_, NVME_IOCTL_ADMIN_CMD, &cmd) != 0) return false;
++  const auto *header =
++      reinterpret_cast<const FEMUTopologyMapHeader *>(buffer.data());
++  if (!valid_header(header->magic, header->version) ||
++      header->record_count > count) return false;
++  const auto *begin = reinterpret_cast<const FEMUTopologyMapRecord *>(header + 1);
++  records.assign(begin, begin + header->record_count);
++  epoch = header->mapping_epoch;
++  return true;
++#endif
++}
++
++bool SSDTopologyRuntime::query_deltas(
++    uint64_t since_epoch, std::vector<FEMUTopologyDeltaRecord> &records,
++    FEMUTopologyMapHeader &response) const {
++#ifdef _WINDOWS
++  (void)since_epoch; (void)records; (void)response;
++  return false;
++#else
++  const size_t bytes = sizeof(FEMUTopologyMapHeader) +
++      static_cast<size_t>(kDeltaBatchRecords) * sizeof(FEMUTopologyDeltaRecord);
++  std::vector<uint8_t> buffer(bytes, 0);
++  nvme_admin_cmd cmd{};
++  cmd.opcode = kFemuAdminOpcode;
++  cmd.addr = reinterpret_cast<uint64_t>(buffer.data());
++  cmd.data_len = static_cast<uint32_t>(bytes);
++  cmd.cdw10 = kQueryDeltas;
++  cmd.cdw12 = static_cast<uint32_t>(since_epoch);
++  cmd.cdw13 = static_cast<uint32_t>(since_epoch >> 32);
++  cmd.cdw14 = kDeltaBatchRecords;
++  cmd.timeout_ms = 2000;
++  if (::ioctl(controller_fd_, NVME_IOCTL_ADMIN_CMD, &cmd) != 0) return false;
++  const auto *header =
++      reinterpret_cast<const FEMUTopologyMapHeader *>(buffer.data());
++  if (!valid_header(header->magic, header->version) ||
++      header->record_count > kDeltaBatchRecords) return false;
++  response = *header;
++  const auto *begin = reinterpret_cast<const FEMUTopologyDeltaRecord *>(header + 1);
++  records.assign(begin, begin + header->record_count);
++  return true;
++#endif
++}
++
++bool SSDTopologyRuntime::query_resource_state(
++    SSDResourceStateSnapshot &snapshot) const {
++#ifdef _WINDOWS
++  (void)snapshot;
++  return false;
++#else
++  const uint32_t channels = resource_state_.channels;
++  const uint32_t dies = channels * resource_state_.dies_per_channel;
++  if (channels == 0 || dies == 0) return false;
++  const size_t bytes = sizeof(FEMUTopologyStateHeader) +
++      static_cast<size_t>(channels) * sizeof(FEMUTopologyChannelState) +
++      static_cast<size_t>(dies) * sizeof(FEMUTopologyDieState);
++  std::vector<uint8_t> buffer(bytes, 0);
++  nvme_admin_cmd cmd{};
++  cmd.opcode = kFemuAdminOpcode;
++  cmd.addr = reinterpret_cast<uint64_t>(buffer.data());
++  cmd.data_len = static_cast<uint32_t>(bytes);
++  cmd.cdw10 = kQueryResourceState;
++  cmd.timeout_ms = 1000;
++  if (::ioctl(controller_fd_, NVME_IOCTL_ADMIN_CMD, &cmd) != 0) return false;
++  const auto *header =
++      reinterpret_cast<const FEMUTopologyStateHeader *>(buffer.data());
++  if (!valid_header(header->magic, header->version) ||
++      header->channel_count != channels || header->die_count != dies) return false;
++  const auto *channel_records =
++      reinterpret_cast<const FEMUTopologyChannelState *>(header + 1);
++  const auto *die_records = reinterpret_cast<const FEMUTopologyDieState *>(
++      channel_records + header->channel_count);
++  snapshot = resource_state_;
++  snapshot.mapping_epoch = header->mapping_epoch;
++  snapshot.sample_time_ns = header->sample_time_ns;
++  snapshot.channel_wait_ns.assign(channels, 0);
++  snapshot.channel_gc_wait_ns.assign(channels, 0);
++  snapshot.die_wait_ns.assign(dies, 0);
++  snapshot.die_gc_wait_ns.assign(dies, 0);
++  for (uint32_t i = 0; i < channels; ++i) {
++    if (channel_records[i].channel >= channels) continue;
++    snapshot.channel_wait_ns[channel_records[i].channel] = channel_records[i].wait_ns;
++    snapshot.channel_gc_wait_ns[channel_records[i].channel] =
++        channel_records[i].gc_wait_ns;
++  }
++  for (uint32_t i = 0; i < dies; ++i) {
++    const uint32_t index = die_records[i].channel * snapshot.dies_per_channel +
++                           die_records[i].die;
++    if (index >= dies) continue;
++    snapshot.die_wait_ns[index] = die_records[i].wait_ns;
++    snapshot.die_gc_wait_ns[index] = die_records[i].gc_wait_ns;
++  }
++  return true;
++#endif
++}
++
++bool SSDTopologyRuntime::load_fiemap(const std::string &path) {
++#ifdef _WINDOWS
++  (void)path;
++  return false;
++#else
++  (void)path;
++  extents_.clear();
++  constexpr uint32_t kExtentBatch = 512;
++  uint64_t logical_start = 0;
++  for (;;) {
++    const size_t bytes = sizeof(struct fiemap) +
++        static_cast<size_t>(kExtentBatch) * sizeof(struct fiemap_extent);
++    std::vector<uint8_t> buffer(bytes, 0);
++    auto *map = reinterpret_cast<struct fiemap *>(buffer.data());
++    map->fm_start = logical_start;
++    map->fm_length = FIEMAP_MAX_OFFSET;
++    map->fm_flags = FIEMAP_FLAG_SYNC;
++    map->fm_extent_count = kExtentBatch;
++    if (::ioctl(index_fd_, FS_IOC_FIEMAP, map) != 0 || map->fm_mapped_extents == 0)
++      break;
++    bool last = false;
++    for (uint32_t i = 0; i < map->fm_mapped_extents; ++i) {
++      const auto &extent = map->fm_extents[i];
++      if ((extent.fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC |
++                              FIEMAP_EXTENT_ENCODED | FIEMAP_EXTENT_DATA_INLINE)) != 0)
++        return false;
++      extents_.push_back({extent.fe_logical, extent.fe_physical, extent.fe_length});
++      logical_start = extent.fe_logical + extent.fe_length;
++      last = (extent.fe_flags & FIEMAP_EXTENT_LAST) != 0;
++    }
++    if (last) break;
++  }
++  return !extents_.empty();
++#endif
++}
++
++bool SSDTopologyRuntime::discover_partition_start() {
++#ifdef _WINDOWS
++  return false;
++#else
++  // FIEMAP reports physical offsets relative to the filesystem block device.
++  // For a partition, FEMU's FTL LPN is relative to the whole namespace, so add
++  // /sys/dev/block/<major>:<minor>/start.  An explicit environment override is
++  // retained for unusual device-mapper stacks and reproducibility.
++  uint64_t override_sectors = 0;
++  const char *override_raw =
++      std::getenv("DISKANN_FIEMAP_PARTITION_START_SECTORS");
++  if (override_raw != nullptr) {
++    if (!parse_u64(override_raw, override_sectors)) {
++      std::cerr << "Invalid DISKANN_FIEMAP_PARTITION_START_SECTORS value."
++                << std::endl;
++      return false;
++    }
++    partition_start_bytes_ = override_sectors * 512ULL;
++    return true;
++  }
++
++  struct stat st{};
++  if (::fstat(index_fd_, &st) != 0) return false;
++  std::ostringstream path;
++  path << "/sys/dev/block/" << major(st.st_dev) << ':' << minor(st.st_dev)
++       << "/start";
++  std::ifstream input(path.str());
++  uint64_t start_sectors = 0;
++  if (!(input >> start_sectors)) {
++    // Whole devices commonly have no start file; zero is then the correct
++    // namespace-relative offset.  A partition must never silently use zero.
++    std::ostringstream partition_path;
++    partition_path << "/sys/dev/block/" << major(st.st_dev) << ':'
++                   << minor(st.st_dev) << "/partition";
++    std::ifstream partition_marker(partition_path.str());
++    unsigned partition_number = 0;
++    if (partition_marker >> partition_number) return false;
++    start_sectors = 0;
++  }
++  partition_start_bytes_ = start_sectors * 512ULL;
++  return true;
++#endif
++}
++
++bool SSDTopologyRuntime::file_offset_to_lpn(uint64_t file_offset,
++                                            uint64_t &lpn) const {
++  auto it = std::upper_bound(extents_.begin(), extents_.end(), file_offset,
++      [](uint64_t value, const FileExtent &extent) { return value < extent.logical; });
++  if (it == extents_.begin()) return false;
++  --it;
++  if (file_offset < it->logical || file_offset >= it->logical + it->length)
++    return false;
++  const uint64_t physical = partition_start_bytes_ + it->physical +
++                            (file_offset - it->logical);
++  if (physical % flash_page_bytes_ != 0) return false;
++  lpn = physical / flash_page_bytes_;
++  return true;
++}
++
++SSDRequestFootprint SSDTopologyRuntime::predicted_footprint(
++    uint64_t file_offset) const {
++  SSDRequestFootprint footprint;
++  const uint64_t count = (request_bytes_ + flash_page_bytes_ - 1) /
++                         flash_page_bytes_;
++  uint64_t first_lpn = file_offset / flash_page_bytes_;
++  uint64_t translated = 0;
++  if (file_offset_to_lpn(file_offset, translated)) first_lpn = translated;
++  footprint.pages.reserve(count);
++  for (uint64_t i = 0; i < count; ++i) {
++    const SSDResourceTag predicted =
++        predict_ssd_resource(first_lpn + i, fallback_config_);
++    footprint.pages.push_back({first_lpn + i, 0,
++        static_cast<uint16_t>(predicted.channel),
++        static_cast<uint16_t>(predicted.die),
++        static_cast<uint16_t>(predicted.plane), 0, 0, true});
++  }
++  return footprint;
++}
++
++bool SSDTopologyRuntime::rebuild_full_mapping() {
++  const uint64_t physical_pages =
++      (request_bytes_ + flash_page_bytes_ - 1) / flash_page_bytes_;
++
++  // A full snapshot can span many vendor commands.  Retry if the FTL mapping
++  // epoch changes between any two batches so the in-memory table is never a
++  // mixture of pre- and post-GC locations.
++  for (unsigned attempt = 0; attempt < 3; ++attempt) {
++    std::vector<SSDRequestFootprint> footprints(page_offsets_.size());
++    std::unordered_map<uint64_t, std::vector<std::pair<uint32_t, uint32_t>>> refs;
++    std::set<uint64_t> lpns;
++
++    for (uint32_t pid = 0; pid < page_offsets_.size(); ++pid) {
++      std::vector<uint64_t> translated_lpns;
++      translated_lpns.reserve(physical_pages);
++      for (uint32_t slot = 0; slot < physical_pages; ++slot) {
++        uint64_t lpn = 0;
++        const uint64_t file_offset = page_offsets_[pid] +
++                                     static_cast<uint64_t>(slot) *
++                                         flash_page_bytes_;
++        if (!file_offset_to_lpn(file_offset, lpn)) {
++          translated_lpns.clear();
++          break;
++        }
++        translated_lpns.push_back(lpn);
++      }
++      if (translated_lpns.size() != physical_pages) {
++        footprints[pid] = predicted_footprint(page_offsets_[pid]);
++        continue;
++      }
++      footprints[pid].authoritative = true;
++      footprints[pid].pages.resize(physical_pages);
++      for (uint32_t slot = 0; slot < physical_pages; ++slot) {
++        const uint64_t lpn = translated_lpns[slot];
++        footprints[pid].pages[slot].lpn = lpn;
++        refs[lpn].push_back({pid, slot});
++        lpns.insert(lpn);
++      }
++    }
++
++    FEMUTopologyInfo before{};
++    if (!query_info(before)) return false;
++    const uint64_t snapshot_epoch = before.mapping_epoch;
++    bool consistent = true;
++    std::unordered_map<uint64_t, FEMUTopologyMapRecord> mapping;
++    for (auto it = lpns.begin(); it != lpns.end();) {
++      const uint64_t start = *it;
++      uint32_t count = 1;
++      auto next = std::next(it);
++      while (next != lpns.end() && *next == start + count &&
++             count < kMapBatchRecords) {
++        ++count;
++        ++next;
++      }
++      std::vector<FEMUTopologyMapRecord> records;
++      uint64_t batch_epoch = 0;
++      if (!query_map_range(start, count, records, batch_epoch)) return false;
++      if (batch_epoch != snapshot_epoch) {
++        consistent = false;
++        break;
++      }
++      for (const auto &record : records) mapping[record.lpn] = record;
++      it = next;
++    }
++    FEMUTopologyInfo after{};
++    if (!query_info(after)) return false;
++    if (!consistent || after.mapping_epoch != snapshot_epoch) continue;
++
++    for (const auto &entry : refs) {
++      auto record = mapping.find(entry.first);
++      if (record == mapping.end() || !record->second.valid) {
++        for (const auto &reference : entry.second)
++          footprints[reference.first].authoritative = false;
++        continue;
++      }
++      for (const auto &reference : entry.second) {
++        auto &tag = footprints[reference.first].pages[reference.second];
++        tag = {record->second.lpn, record->second.ppa, record->second.channel,
++               record->second.die, record->second.plane, record->second.block,
++               record->second.page, true};
++      }
++    }
++    for (uint32_t pid = 0; pid < footprints.size(); ++pid) {
++      if (!footprints[pid].authoritative)
++        footprints[pid] = predicted_footprint(page_offsets_[pid]);
++    }
++
++    {
++      std::lock_guard<std::mutex> lock(mutex_);
++      page_footprints_.swap(footprints);
++      lpn_references_.swap(refs);
++      for (uint32_t pid = 0; pid < page_footprints_.size(); ++pid)
++        refresh_compact_tag_locked(pid);
++    }
++    mapping_epoch_.store(snapshot_epoch);
++    authoritative_.store(true);
++    full_rebuilds_.fetch_add(1);
++    return true;
++  }
++  return false;
++}
++
++void SSDTopologyRuntime::apply_delta(const FEMUTopologyDeltaRecord &delta) {
++  std::lock_guard<std::mutex> lock(mutex_);
++  auto references = lpn_references_.find(delta.mapping.lpn);
++  if (references == lpn_references_.end()) return;
++  for (const auto &reference : references->second) {
++    if (reference.first >= page_footprints_.size() ||
++        reference.second >= page_footprints_[reference.first].pages.size()) continue;
++    auto &tag = page_footprints_[reference.first].pages[reference.second];
++    tag = {delta.mapping.lpn, delta.mapping.ppa, delta.mapping.channel,
++           delta.mapping.die, delta.mapping.plane, delta.mapping.block,
++           delta.mapping.page,
++           delta.mapping.valid != 0};
++    const auto &pages = page_footprints_[reference.first].pages;
++    page_footprints_[reference.first].authoritative =
++        std::all_of(pages.begin(), pages.end(),
++                    [](const SSDPhysicalPageTag &page) { return page.valid; });
++    refresh_compact_tag_locked(reference.first);
++  }
++}
++
++void SSDTopologyRuntime::refresh_loop() {
++  auto next_mapping_refresh = std::chrono::steady_clock::now();
++  while (!stopping_.load()) {
++    SSDResourceStateSnapshot state;
++    if (query_resource_state(state)) {
++      publish_resource_state(state);
++      std::lock_guard<std::mutex> lock(mutex_);
++      resource_state_ = std::move(state);
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now >= next_mapping_refresh) {
++      // Drain all available pages.  The FEMU response epoch is the final
++      // record represented by each batch, so no update is skipped.
++      for (;;) {
++        const uint64_t before = mapping_epoch_.load();
++        std::vector<FEMUTopologyDeltaRecord> deltas;
++        FEMUTopologyMapHeader header{};
++        if (!query_deltas(before, deltas, header)) break;
++        if ((header.flags & FEMU_TOPOLOGY_FLAG_DELTA_OVERFLOW) != 0) {
++          delta_overflows_.fetch_add(1);
++          rebuild_full_mapping();
++          break;
++        }
++        for (const auto &delta : deltas) {
++          apply_delta(delta);
++          delta_updates_.fetch_add(1);
++        }
++        mapping_epoch_.store(header.mapping_epoch);
++        if (deltas.size() < kDeltaBatchRecords ||
++            header.mapping_epoch == before) break;
++      }
++      next_mapping_refresh = now +
++          std::chrono::milliseconds(mapping_refresh_ms_);
++    }
++    std::this_thread::sleep_for(std::chrono::microseconds(state_refresh_us_));
++  }
++}
++
++bool SSDTopologyRuntime::initialize(
++    const std::string &index_path, const std::vector<uint64_t> &page_offsets,
++    uint64_t request_bytes, const SSDTopologyConfig &fallback_config) {
++  stop();
++  stopping_.store(false);
++  index_path_ = index_path;
++  page_offsets_ = page_offsets;
++  request_bytes_ = request_bytes;
++  fallback_config_ = fallback_config;
++  mapping_refresh_ms_ =
++      env_u32("DISKANN_TOPOLOGY_REFRESH_MS", 100, 1, 60000);
++  state_refresh_us_ =
++      env_u32("DISKANN_TOPOLOGY_STATE_REFRESH_US", 50000, 100, 1000000);
++  page_footprints_.resize(page_offsets_.size());
++  for (uint32_t pid = 0; pid < page_offsets_.size(); ++pid)
++    page_footprints_[pid] = predicted_footprint(page_offsets_[pid]);
++
++  if (!open_devices()) return false;
++  FEMUTopologyInfo info{};
++  if (!query_info(info)) {
++    std::cerr << "Real SSD topology disabled: FEMU topology ABI unavailable."
++              << std::endl;
++    return false;
++  }
++  flash_page_bytes_ = static_cast<uint64_t>(info.sector_bytes) *
++                      info.sectors_per_page;
++  fallback_config_.channels = info.channels;
++  fallback_config_.dies_per_channel = info.dies_per_channel;
++  fallback_config_.planes_per_die = info.planes_per_die;
++  fallback_config_.channel_first = info.placement_mode != 0;
++  resource_state_.channels = info.channels;
++  resource_state_.dies_per_channel = info.dies_per_channel;
++  resource_state_.page_read_latency_ns = info.page_read_latency_ns;
++  resource_state_.channel_transfer_latency_ns =
++      info.channel_transfer_latency_ns;
++  compact_page_tag_count_ = page_offsets_.size();
++  compact_page_tags_ =
++      std::make_unique<std::atomic<uint64_t>[]>(compact_page_tag_count_);
++  for (size_t i = 0; i < compact_page_tag_count_; ++i)
++    compact_page_tags_[i].store(
++        pack_compact_tag(page_footprints_[i]), std::memory_order_relaxed);
++  compact_channel_count_ = info.channels;
++  compact_die_count_ =
++      static_cast<size_t>(info.channels) * info.dies_per_channel;
++  compact_channel_wait_ns_ =
++      std::make_unique<std::atomic<uint64_t>[]>(compact_channel_count_);
++  compact_die_wait_ns_ =
++      std::make_unique<std::atomic<uint64_t>[]>(compact_die_count_);
++  for (size_t i = 0; i < compact_channel_count_; ++i)
++    compact_channel_wait_ns_[i].store(0, std::memory_order_relaxed);
++  for (size_t i = 0; i < compact_die_count_; ++i)
++    compact_die_wait_ns_[i].store(0, std::memory_order_relaxed);
++  compact_page_read_latency_ns_.store(info.page_read_latency_ns);
++  compact_channel_transfer_latency_ns_.store(
++      info.channel_transfer_latency_ns);
++
++  if (!discover_partition_start()) {
++    std::cerr << "Real SSD topology disabled: cannot determine partition "
++                 "start offset."
++              << std::endl;
++    return false;
++  }
++  if (!load_fiemap(index_path_)) {
++    std::cerr << "Real SSD topology disabled: FIEMAP translation failed."
++              << std::endl;
++    return false;
++  }
++  if (!rebuild_full_mapping()) {
++    std::cerr << "Real SSD topology disabled: bulk PPA query failed."
++              << std::endl;
++    return false;
++  }
++  SSDResourceStateSnapshot state;
++  if (query_resource_state(state)) {
++    publish_resource_state(state);
++    std::lock_guard<std::mutex> lock(mutex_);
++    resource_state_ = std::move(state);
++  }
++  std::cerr << "Loaded authoritative FEMU topology: pages="
++            << page_footprints_.size() << " epoch=" << mapping_epoch_.load()
++            << " mapping_refresh_ms=" << mapping_refresh_ms_
++            << " state_refresh_us=" << state_refresh_us_
++            << " partition_start_bytes=" << partition_start_bytes_
++            << std::endl;
++  refresh_thread_ = std::thread(&SSDTopologyRuntime::refresh_loop, this);
++  return true;
++}
++
++uint64_t SSDTopologyRuntime::pack_compact_tag(const SSDRequestFootprint &f) const {
++  return encode_compact_footprint(f, fallback_config_.channels, fallback_config_.dies_per_channel);
++}
++SSDCompactResourceTag SSDTopologyRuntime::unpack_compact_tag(uint64_t p) {
++  return decode_compact_footprint(p);
++}
++
++void SSDTopologyRuntime::refresh_compact_tag_locked(uint32_t page_id) {
++  if (!compact_page_tags_ || page_id >= compact_page_tag_count_ ||
++      page_id >= page_footprints_.size())
++    return;
++  compact_page_tags_[page_id].store(
++      pack_compact_tag(page_footprints_[page_id]),
++      std::memory_order_release);
++}
++
++void SSDTopologyRuntime::publish_resource_state(
++    const SSDResourceStateSnapshot &snapshot) {
++  compact_page_read_latency_ns_.store(
++      snapshot.page_read_latency_ns, std::memory_order_relaxed);
++  compact_channel_transfer_latency_ns_.store(
++      snapshot.channel_transfer_latency_ns, std::memory_order_relaxed);
++  if (compact_channel_wait_ns_) {
++    const size_t count = std::min(
++        compact_channel_count_, snapshot.channel_wait_ns.size());
++    for (size_t i = 0; i < count; ++i) {
++      uint64_t wait = snapshot.channel_wait_ns[i];
++      if (i < snapshot.channel_gc_wait_ns.size())
++        wait = std::max(wait, snapshot.channel_gc_wait_ns[i]);
++      compact_channel_wait_ns_[i].store(wait, std::memory_order_relaxed);
++    }
++  }
++  if (compact_die_wait_ns_) {
++    const size_t count =
++        std::min(compact_die_count_, snapshot.die_wait_ns.size());
++    for (size_t i = 0; i < count; ++i) {
++      uint64_t wait = snapshot.die_wait_ns[i];
++      if (i < snapshot.die_gc_wait_ns.size())
++        wait = std::max(wait, snapshot.die_gc_wait_ns[i]);
++      compact_die_wait_ns_[i].store(wait, std::memory_order_relaxed);
++    }
++  }
++}
++
++SSDCompactResourceTag SSDTopologyRuntime::compact_tag_for_page(
++    uint32_t page_id) const {
++  if (!compact_page_tags_ || page_id >= compact_page_tag_count_) return {};
++  return unpack_compact_tag(
++      compact_page_tags_[page_id].load(std::memory_order_acquire));
++}
++
++uint64_t SSDTopologyRuntime::compact_resource_wait_ns(
++    const SSDCompactResourceTag &tag) const {
++  if (!tag.valid) return 0;
++  uint64_t wait = 0;
++  for(unsigned c=0;c<compact_channel_count_ && c<8;++c)
++    if(compact_channel_wait_ns_ && (tag.channel_mask & (1u<<c)))
++      wait=std::max(wait,compact_channel_wait_ns_[c].load(std::memory_order_relaxed));
++  for(unsigned d=0;d<compact_die_count_ && d<32;++d)
++    if(compact_die_wait_ns_ && (tag.die_mask & (uint32_t{1}<<d)))
++      wait=std::max(wait,compact_die_wait_ns_[d].load(std::memory_order_relaxed));
++  return wait;
++}
++
++uint64_t SSDTopologyRuntime::compact_service_ns(
++    const SSDCompactResourceTag &tag) const {
++  if (!tag.valid) return 0;
++  const uint64_t read =
++      static_cast<uint64_t>(std::max<uint8_t>(1, tag.read_rounds)) *
++      compact_page_read_latency_ns_.load(std::memory_order_relaxed);
++  const uint64_t transfer =
++      static_cast<uint64_t>(std::max<uint8_t>(1, tag.max_channel_pages)) *
++      compact_channel_transfer_latency_ns_.load(std::memory_order_relaxed);
++  return std::max(read, transfer);
++}
++
++SSDRequestFootprint SSDTopologyRuntime::footprint_for_page(
++    uint32_t page_id) const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  if (page_id >= page_footprints_.size()) return {};
++  return page_footprints_[page_id];
++}
++
++std::vector<SSDRequestFootprint> SSDTopologyRuntime::footprints_for_pages(
++    const std::vector<uint32_t> &page_ids) const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  std::vector<SSDRequestFootprint> result;
++  result.reserve(page_ids.size());
++  for (const uint32_t page_id : page_ids) {
++    if (page_id < page_footprints_.size())
++      result.push_back(page_footprints_[page_id]);
++    else
++      result.emplace_back();
++  }
++  return result;
++}
++
++SSDResourceStateSnapshot SSDTopologyRuntime::resource_state() const {
++  std::lock_guard<std::mutex> lock(mutex_);
++  return resource_state_;
++}
++
++std::vector<size_t> resource_aware_submission_order(
++    const std::vector<SSDRequestFootprint> &footprints,
++    const SSDResourceStateSnapshot &state) {
++  std::vector<size_t> remaining(footprints.size());
++  for (size_t i = 0; i < remaining.size(); ++i) remaining[i] = i;
++  std::vector<size_t> order;
++  order.reserve(remaining.size());
++  std::vector<uint64_t> channel_load = state.channel_wait_ns;
++  std::vector<uint64_t> die_load = state.die_wait_ns;
++  if (channel_load.size() < state.channels) channel_load.resize(state.channels, 0);
++  const size_t die_count = static_cast<size_t>(state.channels) *
++                           state.dies_per_channel;
++  if (die_load.size() < die_count) die_load.resize(die_count, 0);
++  for (size_t i = 0; i < std::min(channel_load.size(),
++                                  state.channel_gc_wait_ns.size()); ++i)
++    channel_load[i] = std::max(channel_load[i], state.channel_gc_wait_ns[i]);
++  for (size_t i = 0; i < std::min(die_load.size(),
++                                  state.die_gc_wait_ns.size()); ++i)
++    die_load[i] = std::max(die_load[i], state.die_gc_wait_ns[i]);
++
++  while (!remaining.empty()) {
++    size_t best_pos = 0;
++    uint64_t best_finish = std::numeric_limits<uint64_t>::max();
++    for (size_t pos = 0; pos < remaining.size(); ++pos) {
++      const auto &footprint = footprints[remaining[pos]];
++      uint64_t finish = 0;
++      std::unordered_map<uint16_t, uint32_t> channel_pages;
++      std::unordered_map<uint64_t, std::set<uint64_t>> die_rounds;
++      for (const auto &page : footprint.pages) {
++        if (!page.valid || page.channel >= state.channels ||
++            page.die >= state.dies_per_channel) continue;
++        channel_pages[page.channel]++;
++        die_rounds[page.die_key()].insert(
++            (static_cast<uint64_t>(page.block) << 32) | page.page);
++      }
++      for (const auto &entry : channel_pages) {
++        const uint16_t channel = entry.first;
++        finish = std::max(finish, channel_load[channel] +
++            static_cast<uint64_t>(entry.second) *
++                state.channel_transfer_latency_ns);
++      }
++      for (const auto &entry : die_rounds) {
++        const uint64_t die_key = entry.first;
++        const uint32_t channel = static_cast<uint32_t>(die_key >> 32);
++        const uint32_t die = static_cast<uint32_t>(die_key);
++        const size_t index = static_cast<size_t>(channel) *
++                             state.dies_per_channel + die;
++        finish = std::max(finish, die_load[index] +
++            static_cast<uint64_t>(entry.second.size()) *
++                state.page_read_latency_ns);
++      }
++      if (finish < best_finish) {
++        best_finish = finish;
++        best_pos = pos;
++      }
++    }
++    const size_t selected = remaining[best_pos];
++    order.push_back(selected);
++    std::unordered_map<uint16_t, uint32_t> channel_pages;
++    std::unordered_map<uint64_t, std::set<uint64_t>> die_rounds;
++    for (const auto &page : footprints[selected].pages) {
++      if (!page.valid || page.channel >= state.channels ||
++          page.die >= state.dies_per_channel) continue;
++      channel_pages[page.channel]++;
++      die_rounds[page.die_key()].insert(
++          (static_cast<uint64_t>(page.block) << 32) | page.page);
++    }
++    for (const auto &entry : channel_pages)
++      channel_load[entry.first] += static_cast<uint64_t>(entry.second) *
++                                   state.channel_transfer_latency_ns;
++    for (const auto &entry : die_rounds) {
++      const uint64_t die_key = entry.first;
++      const uint32_t channel = static_cast<uint32_t>(die_key >> 32);
++      const uint32_t die = static_cast<uint32_t>(die_key);
++      die_load[static_cast<size_t>(channel) * state.dies_per_channel + die] +=
++          static_cast<uint64_t>(entry.second.size()) *
++          state.page_read_latency_ns;
++    }
++    remaining.erase(remaining.begin() + static_cast<ptrdiff_t>(best_pos));
++  }
++  return order;
++}
++
++}  // namespace diskann
+diff --git a/tests/search_disk_index.cpp b/tests/search_disk_index.cpp
+index 03f62aa..c6386b7 100644
+--- a/tests/search_disk_index.cpp
++++ b/tests/search_disk_index.cpp
+@@ -1,7 +1,10 @@
++#include "retry_limit.h"
++#include "retry_probe_trace.h"
+ // Copyright (c) Microsoft Corporation. All rights reserved.
+ // Licensed under the MIT license.
+ 
+ #include <atomic>
++#include <cstdlib>
+ #include <cstring>
+ #include <iomanip>
+ #include <omp.h>
+@@ -61,7 +64,7 @@ int search_disk_index(
+     const unsigned num_threads, const unsigned recall_at,
+     const unsigned beamwidth, const unsigned num_nodes_to_cache,
+     const _u32 search_io_limit, const std::vector<unsigned>& Lvec,
+-    const _u32 mem_L,
++    const _u32 mem_L, const size_t max_queries,
+     const bool use_page_search=true,
+     const float use_ratio=1.0,
+     const bool use_reorder_data = false,
+@@ -98,7 +101,13 @@ int search_disk_index(
+     calc_recall_flag = true;
+   }
+ 
+-  std::shared_ptr<AlignedFileReader> reader = nullptr;
++  if (max_queries > 0 && max_queries < query_num) {
++    query_num = max_queries;
++    diskann::cout << "Limiting evaluation to the first " << query_num
++                  << " queries." << std::endl;
++  }
++
++  std::shared_ptr<AlignedFileReader> reader = nullptr;//读指针
+ #ifdef _WINDOWS
+ #ifndef USE_BING_INFRA
+   reader.reset(new WindowsAlignedFileReader());
+@@ -129,21 +138,38 @@ int search_disk_index(
+     _pFlashIndex->load_mem_index(metric, query_dim, mem_index_path, num_threads, mem_L);
+   }
+ 
+-  // cache bfs levels
++  // Optional cache. DISKANN_PAGE_HOTSET_CACHE=1 uses an equal-byte page
++  // budget; otherwise retain the original node cache for fair comparison.
+   std::vector<uint32_t> node_list;
++  const char *page_cache_env = std::getenv("DISKANN_PAGE_HOTSET_CACHE");
++  const bool use_page_hotset_cache =
++      page_cache_env != nullptr && std::string(page_cache_env) != "0";
+   diskann::cout << "Caching " << num_nodes_to_cache
+-                << " BFS nodes around medoid(s)" << std::endl;
+-  //_pFlashIndex->cache_bfs_levels(num_nodes_to_cache, node_list);
+-  if (num_nodes_to_cache > 0){
+-    if(use_sq){
++                << " node-equivalents; mode="
++                << (use_page_hotset_cache ? "page-hotset" : "node")
++                << std::endl;
++  if (num_nodes_to_cache > 0) {
++    if (use_sq) {
+       std::cout << "not support sq cache, please use mem index" << std::endl;
+       exit(-1);
+     }
+-    _pFlashIndex->generate_cache_list_from_sample_queries(
+-        warmup_query_file, 15, 6, num_nodes_to_cache, num_threads, node_list, use_page_search, mem_L);
+-    _pFlashIndex->load_cache_list(node_list);
++    if (use_page_hotset_cache) {
++      if (!use_page_search) {
++        std::cout << "page-hotset cache requires page search" << std::endl;
++        exit(-1);
++      }
++      _pFlashIndex->generate_page_cache_list_from_sample_queries(
++          warmup_query_file, 15, 6, num_nodes_to_cache, num_threads,
++          node_list, mem_L);
++      _pFlashIndex->load_page_cache_list(node_list);
++    } else {
++      _pFlashIndex->generate_cache_list_from_sample_queries(
++          warmup_query_file, 15, 6, num_nodes_to_cache, num_threads,
++          node_list, use_page_search, mem_L);
++      _pFlashIndex->load_cache_list(node_list);
++    }
+   }
+-  
++
+   node_list.clear();
+   node_list.shrink_to_fit();
+ 
+@@ -188,7 +214,7 @@ int search_disk_index(
+                                        warmup_result_dists.data() + (i * 1), 4);
+     }
+     diskann::cout << "..done" << std::endl;
+-  }
++  }//预热阶段，放置冷启动
+ 
+   diskann::cout.setf(std::ios_base::fixed, std::ios_base::floatfield);
+   diskann::cout.precision(2);
+@@ -238,7 +264,21 @@ int search_disk_index(
+     auto stats = new diskann::QueryStats[query_num];
+ 
+     std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+-    auto                  s = std::chrono::high_resolution_clock::now();
++    std::vector<uint64_t> query_start_ns(query_num), query_end_ns(query_num);
++    batchmetrics::init(query_num);
++    diskann::RetryLimit::instance();
++    diskann::RetrySlotTrace::instance();
++    setenv("MARGO_PILOT_WARMUP", "1", 1);
++    for (size_t wi = 0; wi < std::min<size_t>(10, query_num); ++wi) {
++      _pFlashIndex->page_search(query + wi * query_aligned_dim, recall_at, mem_L, L,
++        query_result_ids_64.data() + wi * recall_at,
++        query_result_dists[test_id].data() + wi * recall_at,
++        optimized_beamwidth, search_io_limit, use_reorder_data, use_ratio, nullptr);
++    }
++    setenv("MARGO_PILOT_WARMUP", "0", 1);
++    diskann::RetryProbeTrace::instance();
++    batchmetrics::measurement_gate();
++    auto                  s = std::chrono::steady_clock::now();//计时开始
+ 
+     // Using branching outside the for loop instead of inside and 
+     // std::function/std::mem_fn for less switching and function calling overhead
+@@ -255,11 +295,15 @@ int search_disk_index(
+       }else{
+   #pragma omp parallel for schedule(dynamic, 1)
+         for (_s64 i = 0; i < (int64_t) query_num; i++) {
++          batchmetrics::begin(i);
++          query_start_ns[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+           _pFlashIndex->page_search(
+               query + (i * query_aligned_dim), recall_at, mem_L, L,
+               query_result_ids_64.data() + (i * recall_at),
+               query_result_dists[test_id].data() + (i * recall_at),
+               optimized_beamwidth, search_io_limit, use_reorder_data, use_ratio, stats + i);
++          query_end_ns[i] = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++          batchmetrics::end();
+         }
+       }
+     } else {
+@@ -276,8 +320,9 @@ int search_disk_index(
+             optimized_beamwidth, search_io_limit, use_reorder_data, stats + i, mem_L);
+       }
+     }
+-    auto                          e = std::chrono::high_resolution_clock::now();
++    auto                          e = std::chrono::steady_clock::now();//计时结束
+     std::chrono::duration<double> diff = e - s;
++    batchmetrics::dump();
+     float qps = (1.0 * query_num) / (1.0 * diff.count());
+ 
+     diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(),
+@@ -288,18 +333,169 @@ int search_disk_index(
+         stats, query_num,
+         [](const diskann::QueryStats& stats) { return stats.total_us; });
+ 
++    auto latency_50 = diskann::get_percentile_stats<float>(
++        stats, query_num, 0.50,
++        [](const diskann::QueryStats& stats) { return stats.total_us; });
++
++    auto latency_95 = diskann::get_percentile_stats<float>(
++        stats, query_num, 0.95,
++        [](const diskann::QueryStats& stats) { return stats.total_us; });
++
++    auto latency_99 = diskann::get_percentile_stats<float>(
++        stats, query_num, 0.99,
++        [](const diskann::QueryStats& stats) { return stats.total_us; });
++
+     auto latency_999 = diskann::get_percentile_stats<float>(
+         stats, query_num, 0.999,
+         [](const diskann::QueryStats& stats) { return stats.total_us; });
+ 
+-    auto mean_ios = diskann::get_mean_stats<unsigned>(
+-        stats, query_num,
+-        [](const diskann::QueryStats& stats) { return stats.n_ios; });
++      auto mean_ios = diskann::get_mean_stats<unsigned>(
++          stats, query_num,
++          [](const diskann::QueryStats& stats) { return stats.n_ios; });
++
++      const double mean_slot_refill_batches =
++          diskann::get_mean_stats<unsigned>(
++              stats, query_num,
++              [](const diskann::QueryStats& stats) {
++                return stats.slot_refill_batches;
++              });
++      const double mean_slot_refill_ios = diskann::get_mean_stats<unsigned>(
++          stats, query_num,
++          [](const diskann::QueryStats& stats) {
++            return stats.slot_refill_ios;
++          });
++      const double mean_slot_refill_hits = diskann::get_mean_stats<unsigned>(
++          stats, query_num,
++          [](const diskann::QueryStats& stats) {
++            return stats.slot_refill_prefetch_hits;
++          });
++      const double mean_slot_refill_unused =
++          diskann::get_mean_stats<unsigned>(
++              stats, query_num,
++              [](const diskann::QueryStats& stats) {
++                return stats.slot_refill_unused_pages;
++              });
++      const double mean_slot_refill_disk_batches =
++          diskann::get_mean_stats<unsigned>(
++              stats, query_num,
++              [](const diskann::QueryStats& stats) {
++                return stats.slot_refill_disk_batches;
++              });
++      const double mean_slot_refill_disk_width_sum =
++          diskann::get_mean_stats<unsigned>(
++              stats, query_num,
++              [](const diskann::QueryStats& stats) {
++                return stats.slot_refill_disk_width_sum;
++              });
++      const double mean_slot_refill_logical_ios =
++          diskann::get_mean_stats<unsigned>(
++              stats, query_num,
++              [](const diskann::QueryStats& stats) {
++                return stats.slot_refill_logical_disk_ios;
++              });
+ 
+     auto mean_cpus = diskann::get_mean_stats<float>(
+         stats, query_num,
+         [](const diskann::QueryStats& stats) { return stats.cpu_us; });
+ 
++    // Keep resource-aware scheduling diagnostics next to the regular search
++    // metrics so an experiment can distinguish a semantic no-op from a
++    // scheduler that actually changed the candidate batches.
++    const double mean_rabfs_batches = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_batches; });
++    const double mean_rabfs_candidates = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_pool_candidates; });
++    const double mean_rabfs_resources = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_unique_resources; });
++    const double mean_rabfs_collisions = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_resource_collisions; });
++    const double mean_rabfs_channel_overlap = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_channel_overlap_pairs; });
++    const double mean_rabfs_die_overlap = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_die_overlap_pairs; });
++    const double mean_rabfs_reordered = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_reordered_positions; });
++    const double mean_rabfs_authoritative = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_authoritative_batches; });
++    const double mean_rabfs_footprint_pages = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_footprint_pages; });
++
++    const double mean_rabfs_admission_waves = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_admission_waves; });
++    const double mean_rabfs_io_submissions = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_io_submissions; });
++    const double mean_rabfs_global_admissions = diskann::get_mean_stats<unsigned>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_global_admissions; });
++    const double mean_rabfs_global_wait_us = diskann::get_mean_stats<float>(
++        stats, query_num,
++        [](const diskann::QueryStats& stats) { return stats.rabfs_global_wait_us; });
++    const double mean_rabfs_candidate_substitutions =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_candidate_substitutions;
++            });
++    const double mean_rabfs_ann_distance_penalty =
++        diskann::get_mean_stats<float>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_ann_distance_penalty;
++            });
++    const double mean_rabfs_fast_path_batches =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_fast_path_batches;
++            });
++    const double mean_rabfs_slow_path_batches =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_slow_path_batches;
++            });
++    const double mean_rabfs_conflict_slots =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_conflict_slots;
++            });
++    const double mean_rabfs_pool_expansions =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_pool_expansions;
++            });
++    const double mean_rabfs_rejected_distance =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_rejected_distance;
++            });
++    const double mean_rabfs_rejected_saving =
++        diskann::get_mean_stats<unsigned>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_rejected_saving;
++            });
++    const double mean_rabfs_estimated_saving_ns =
++        diskann::get_mean_stats<uint64_t>(
++            stats, query_num,
++            [](const diskann::QueryStats& stats) {
++              return stats.rabfs_estimated_saving_ns;
++            });
++
+     float recall = 0;
+     if (calc_recall_flag) {
+       recall = diskann::calculate_recall(query_num, gt_ids, gt_dists, gt_dim,
+@@ -318,6 +514,110 @@ int search_disk_index(
+       diskann::cout << std::setw(16) << recall << std::endl;
+     } else
+       diskann::cout << std::endl;
++    diskann::cout << "RUN_METRICS"
++                  << " SECTOR_LEN=" << SECTOR_LEN
++                  << " PAGE_SEARCH=" << (use_page_search ? 1 : 0)
++                  << " QUERIES=" << query_num
++                  << " L=" << L
++                  << " W=" << optimized_beamwidth
++                  << std::setprecision(12) << " MEASURE_SECONDS=" << diff.count() << " QPS=" << qps
++                  << " MEAN_US=" << mean_latency
++                  << " P50_US=" << latency_50
++                  << " P95_US=" << latency_95
++                  << " P99_US=" << latency_99
++                  << " P999_US=" << latency_999
++                  << " MEAN_IOS=" << mean_ios
++                  << " TOTAL_IOS="
++                  << static_cast<uint64_t>(mean_ios * query_num + 0.5)
++                  << " RECALL=" << recall << std::endl;
++      diskann::cout << "LATENCY_US p50=" << latency_50
++                  << " p95=" << latency_95
++                  << " p99=" << latency_99
++                    << " p99.9=" << latency_999 << std::endl;
++      if (std::getenv("DISKANN_PAGE_CACHE_SLOT_REFILL") != nullptr) {
++        const double mean_disk_width = mean_slot_refill_disk_batches > 0
++            ? mean_slot_refill_disk_width_sum /
++                  mean_slot_refill_disk_batches
++            : 0.0;
++        diskann::cout << "SLOT_REFILL mean batches="
++                      << mean_slot_refill_batches
++                      << " physical_refill_ios=" << mean_slot_refill_ios
++                      << " prefetch_hits=" << mean_slot_refill_hits
++                      << " unused_pages=" << mean_slot_refill_unused
++                      << " disk_batches=" << mean_slot_refill_disk_batches
++                      << " disk_width=" << mean_disk_width
++                      << " logical_disk_ios="
++                      << mean_slot_refill_logical_ios << std::endl;
++      }
++    if (std::getenv("DISKANN_RABFS") != nullptr &&
++        std::string(std::getenv("DISKANN_RABFS")) != "0") {
++      diskann::cout << "RABFS mean batches=" << mean_rabfs_batches
++                    << " candidates=" << mean_rabfs_candidates
++                    << " unique_resources=" << mean_rabfs_resources
++                    << " collisions=" << mean_rabfs_collisions
++                    << " channel_overlap_pairs=" << mean_rabfs_channel_overlap
++                    << " die_overlap_pairs=" << mean_rabfs_die_overlap
++                    << " reordered_positions=" << mean_rabfs_reordered
++                    << " authoritative_batches=" << mean_rabfs_authoritative
++                    << " footprint_pages=" << mean_rabfs_footprint_pages
++                    << " admission_waves=" << mean_rabfs_admission_waves
++                    << " io_submissions=" << mean_rabfs_io_submissions
++                    << " candidate_substitutions="
++                    << mean_rabfs_candidate_substitutions
++                    << " ann_distance_penalty="
++                    << mean_rabfs_ann_distance_penalty
++                    << " fast_path_batches="
++                    << mean_rabfs_fast_path_batches
++                    << " slow_path_batches="
++                    << mean_rabfs_slow_path_batches
++                    << " conflict_slots="
++                    << mean_rabfs_conflict_slots
++                    << " pool_expansions="
++                    << mean_rabfs_pool_expansions
++                    << " rejected_distance="
++                    << mean_rabfs_rejected_distance
++                    << " rejected_saving="
++                    << mean_rabfs_rejected_saving
++                    << " estimated_saving_ns="
++                    << mean_rabfs_estimated_saving_ns
++                    << " pool_multiplier="
++                    << (std::getenv("DISKANN_RABFS_POOL_MULTIPLIER")
++                            ? std::getenv("DISKANN_RABFS_POOL_MULTIPLIER")
++                            : "2")
++                    << " distance_epsilon="
++                    << (std::getenv("DISKANN_RABFS_DISTANCE_EPSILON")
++                            ? std::getenv("DISKANN_RABFS_DISTANCE_EPSILON")
++                            : "0.02")
++                    << " min_saving_us="
++                    << (std::getenv("DISKANN_RABFS_MIN_SAVING_US")
++                            ? std::getenv("DISKANN_RABFS_MIN_SAVING_US")
++                            : "40")
++                    << " resource_weight="
++                    << (std::getenv("DISKANN_RABFS_RESOURCE_WEIGHT")
++                            ? std::getenv("DISKANN_RABFS_RESOURCE_WEIGHT")
++                            : "1")
++                    << " mode=fastpath-conflict-replacement" << std::endl;
++    }
++    const char *query_stats_path = std::getenv("DISKANN_QUERY_STATS_CSV");
++    if (query_stats_path != nullptr && *query_stats_path != '\0') {
++      std::ofstream query_stats_out(query_stats_path);
++      query_stats_out << "query_id,visited_nodes,io_pages,n_4k,n_cmps,n_hops,total_us,io_us,cpu_us,status,query_start_ns,query_end_ns,latency_us,retry_count,conflict_slot_count,replacement_count,fallback_count,max_slot_retry_observed,retry_limit_stop_count,candidate_exhausted_count,zero_probe_fallback_count\n";
++      query_stats_out << std::setprecision(17);
++      for (uint64_t query_id = 0; query_id < query_num; ++query_id) {
++        const auto &query_stat = stats[query_id];
++        query_stats_out << query_id << ',' << query_stat.n_nodes << ','
++                        << query_stat.n_ios << ',' << query_stat.n_4k << ','
++                        << query_stat.n_cmps << ',' << query_stat.n_hops << ','
++                        << query_stat.total_us << ',' << query_stat.io_us << ','
++                        << query_stat.cpu_us << ",completed,"
++                        << query_start_ns[query_id] << ',' << query_end_ns[query_id] << ','
++                        << (query_end_ns[query_id]-query_start_ns[query_id])/1000.0 << ','
++                        << query_stat.retry_count << ',' << query_stat.conflict_slot_count << ','
++                        << query_stat.replacement_count << ',' << query_stat.fallback_count << ',' << query_stat.max_slot_retry_observed << ',' << query_stat.retry_limit_stop_count << ',' << query_stat.candidate_exhausted_count << ',' << query_stat.zero_probe_fallback_count << '\n';
++      }
++      diskann::cout << "QUERY_STATS_CSV path=" << query_stats_path
++                    << " queries=" << query_num << std::endl;
++    }
+     delete[] stats;
+   }
+ 
+@@ -350,6 +650,7 @@ int main(int argc, char** argv) {
+       query_file, gt_file, disk_file_path, mem_index_path;
+   unsigned              num_threads, K, W, num_nodes_to_cache, search_io_limit;
+   unsigned              mem_L;
++  size_t                max_queries;
+   std::vector<unsigned> Lvec;
+   bool                  use_reorder_data = false;
+   bool                  use_page_search = true;
+@@ -406,6 +707,9 @@ int main(int argc, char** argv) {
+                        "Use SQ-compressed disk vector.");
+     desc.add_options()("mem_L", po::value<unsigned>(&mem_L)->default_value(0),
+                        "The L of the in-memory navigation graph while searching. Use 0 to disable");
++    desc.add_options()("max_queries",
++                       po::value<size_t>(&max_queries)->default_value(0),
++                       "Maximum number of queries to evaluate; 0 uses all queries");
+     desc.add_options()("use_page_search", po::value<bool>(&use_page_search)->default_value(1),
+                        "Use 1 for page search (default), 0 for DiskANN beam search");
+     desc.add_options()("use_ratio", po::value<float>(&use_ratio)->default_value(1.0f),
+@@ -477,19 +781,21 @@ int main(int argc, char** argv) {
+                                       result_path_prefix, query_file, gt_file,
+                                       disk_file_path,
+                                       num_threads, K, W, num_nodes_to_cache,
+-                                      search_io_limit, Lvec, mem_L, use_page_search, use_ratio, use_reorder_data, use_sq);
++                                      search_io_limit, Lvec, mem_L, max_queries,
++                                      use_page_search, use_ratio, use_reorder_data, use_sq);
+     else if (data_type == std::string("int8"))
+       return search_disk_index<int8_t>(metric, index_path_prefix,
+                                        mem_index_path,
+                                        result_path_prefix, query_file, gt_file,
+                                        disk_file_path,
+                                        num_threads, K, W, num_nodes_to_cache,
+-                                       search_io_limit, Lvec, mem_L, use_page_search, use_ratio, use_reorder_data);
++                                       search_io_limit, Lvec, mem_L, max_queries,
++                                       use_page_search, use_ratio, use_reorder_data);
+     else if (data_type == std::string("uint8"))
+       return search_disk_index<uint8_t>(
+           metric, index_path_prefix, mem_index_path, result_path_prefix, query_file, gt_file,
+           disk_file_path, num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec, mem_L,
+-          use_page_search, use_ratio, use_reorder_data);
++          max_queries, use_page_search, use_ratio, use_reorder_data);
+     else {
+       std::cerr << "Unsupported data type. Use float or int8 or uint8"
+                 << std::endl;
+diff --git a/tests/utils/index_relayout.cpp b/tests/utils/index_relayout.cpp
+index 008a7ca..1f94cfa 100644
+--- a/tests/utils/index_relayout.cpp
++++ b/tests/utils/index_relayout.cpp
+@@ -26,7 +26,7 @@
+ #include "pq_flash_index.h"
+ #include "aux_utils.h"
+ 
+-#define READ_SECTOR_LEN (size_t) 4096
++#define READ_SECTOR_LEN (size_t) SECTOR_LEN//follow the configured upper-layer sector size
+ #define READ_SECTOR_OFFSET(node_id) \
+   ((_u64) node_id / nnodes_per_sector  + 1) * READ_SECTOR_LEN + ((_u64) node_id % nnodes_per_sector) * max_node_len;
+ #define INF 0xffffffff
+@@ -35,7 +35,8 @@ const std::string partition_index_filename = "_tmp.index";
+ 
+ // Write DiskANN sector data according to graph-partition layout 
+ // The new index data
+-void relayout(const char* indexname, const char* partition_name) {
++void relayout(const char* indexname, const char* partition_name,
++              unsigned channel_count = 0, unsigned graph_width = 0) {
+   _u64                               C;
+   _u64                               _partition_nums;
+   _u64                               _nd;
+@@ -112,7 +113,296 @@ void relayout(const char* indexname, const char* partition_name) {
+   std::cout << "C: " << C << " partition_nums:" << _partition_nums
+             << " _nd:" << _nd << std::endl;
+ 
+-  const _u64 disk_file_size = _partition_nums * SECTOR_LEN + SECTOR_LEN;
++  if (channel_count > 0) {
++    if (graph_width == 0) {
++      throw std::invalid_argument(
++          "graph width is required for channel-aware placement");
++    }
++    const unsigned page_count = static_cast<unsigned>(layout.size());
++    channel_count = std::min(channel_count, page_count);
++    const size_t graph_bytes =
++        (static_cast<size_t>(graph_width) + 1) * sizeof(unsigned);
++    if (graph_bytes > max_node_len) {
++      throw std::invalid_argument("graph width exceeds the serialized node size");
++    }
++    const size_t nhood_offset = max_node_len - graph_bytes;
++
++    std::vector<unsigned> original_page(_nd, INF);
++    for (unsigned page = 0; page < page_count; ++page) {
++      for (unsigned id : layout[page]) original_page[id] = page;
++    }
++
++    std::vector<std::vector<unsigned>> graph(_nd);
++    std::vector<std::vector<std::pair<unsigned, unsigned short>>> page_sources(
++        page_count);
++    for (unsigned source = 0; source < _nd; ++source) {
++      const char* node = mem_index.get() + READ_SECTOR_OFFSET(source);
++      const unsigned nnbrs = *reinterpret_cast<const unsigned*>(
++          node + nhood_offset);
++      if (nnbrs > graph_width) {
++        throw std::runtime_error(
++            "graph width does not match the serialized node records");
++      }
++      const unsigned* nbrs = reinterpret_cast<const unsigned*>(
++          node + nhood_offset + sizeof(unsigned));
++      std::vector<unsigned> unique_pages;
++      graph[source].reserve(nnbrs);
++      unique_pages.reserve(nnbrs);
++      for (unsigned j = 0; j < nnbrs; ++j) {
++        const unsigned nbr = nbrs[j];
++        if (nbr >= _nd || nbr == source || original_page[nbr] == INF) continue;
++        graph[source].push_back(nbr);
++        unique_pages.push_back(original_page[nbr]);
++      }
++      std::sort(unique_pages.begin(), unique_pages.end());
++      for (size_t begin = 0; begin < unique_pages.size();) {
++        size_t end = begin + 1;
++        while (end < unique_pages.size() &&
++               unique_pages[end] == unique_pages[begin]) {
++          ++end;
++        }
++        page_sources[unique_pages[begin]].emplace_back(
++            source, static_cast<unsigned short>(end - begin));
++        begin = end;
++      }
++    }
++
++    std::vector<unsigned> page_order(page_count);
++    for (unsigned page = 0; page < page_count; ++page) page_order[page] = page;
++    std::stable_sort(page_order.begin(), page_order.end(),
++                     [&](unsigned a, unsigned b) {
++      return page_sources[a].size() > page_sources[b].size();
++    });
++
++    std::vector<unsigned short> source_channel_counts(
++        static_cast<size_t>(_nd) * channel_count, 0);
++    std::vector<unsigned> channel_page_load(channel_count, 0);
++    std::vector<unsigned> channel_cursor(channel_count, 0);
++    std::vector<unsigned> old_to_new_page(page_count, INF);
++    std::vector<std::vector<unsigned>> new_layout(page_count);
++
++    // Treat each existing MARGO page as an indivisible unit. This preserves
++    // graph locality and page-I/O count while coloring co-accessed pages onto
++    // different physical channels.
++    for (unsigned old_page : page_order) {
++      std::vector<uint64_t> conflicts(channel_count, 0);
++      for (const auto& source_weight : page_sources[old_page]) {
++        const unsigned source = source_weight.first;
++        const unsigned weight = source_weight.second;
++        const size_t base = static_cast<size_t>(source) * channel_count;
++        for (unsigned ch = 0; ch < channel_count; ++ch) {
++          conflicts[ch] += weight * source_channel_counts[base + ch];
++        }
++      }
++      unsigned best_channel = INF;
++      for (unsigned ch = 0; ch < channel_count; ++ch) {
++        const unsigned capacity =
++            page_count <= ch ? 0 : (page_count - 1 - ch) / channel_count + 1;
++        if (channel_page_load[ch] >= capacity) continue;
++        if (best_channel == INF || conflicts[ch] < conflicts[best_channel] ||
++            (conflicts[ch] == conflicts[best_channel] &&
++             channel_page_load[ch] < channel_page_load[best_channel])) {
++          best_channel = ch;
++        }
++      }
++      if (best_channel == INF) {
++        throw std::runtime_error("channel-aware page placement ran out of capacity");
++      }
++      const unsigned new_page =
++          best_channel + channel_cursor[best_channel] * channel_count;
++      ++channel_cursor[best_channel];
++      ++channel_page_load[best_channel];
++      old_to_new_page[old_page] = new_page;
++      new_layout[new_page] = layout[old_page];
++      for (const auto& source_weight : page_sources[old_page]) {
++        source_channel_counts[
++            static_cast<size_t>(source_weight.first) * channel_count +
++            best_channel] += source_weight.second;
++      }
++    }
++
++    std::vector<unsigned> page_channel(page_count);
++    for (unsigned page = 0; page < page_count; ++page) {
++      page_channel[page] = old_to_new_page[page] % channel_count;
++    }
++    auto collision_objective = [&](const std::vector<unsigned short>& counts) {
++      uint64_t objective = 0;
++      for (unsigned count : counts) {
++        if (count > 1)
++          objective += static_cast<uint64_t>(count) * (count - 1) / 2;
++      }
++      return objective;
++    };
++
++    // The original striped order is a valid balanced coloring. Never start
++    // local refinement from a greedy solution that is worse than that baseline.
++    std::vector<unsigned short> baseline_counts(
++        static_cast<size_t>(_nd) * channel_count, 0);
++    for (unsigned page = 0; page < page_count; ++page) {
++      const unsigned ch = page % channel_count;
++      for (const auto& source_weight : page_sources[page]) {
++        baseline_counts[
++            static_cast<size_t>(source_weight.first) * channel_count + ch] +=
++            source_weight.second;
++      }
++    }
++    if (collision_objective(baseline_counts) <
++        collision_objective(source_channel_counts)) {
++      source_channel_counts.swap(baseline_counts);
++      for (unsigned page = 0; page < page_count; ++page) {
++        page_channel[page] = page % channel_count;
++      }
++    }
++
++    auto swap_delta = [&](unsigned page_a, unsigned page_b, bool apply) {
++      const unsigned channel_a = page_channel[page_a];
++      const unsigned channel_b = page_channel[page_b];
++      if (channel_a == channel_b) return int64_t{0};
++      const auto& sources_a = page_sources[page_a];
++      const auto& sources_b = page_sources[page_b];
++      size_t i = 0, j = 0;
++      int64_t delta = 0;
++      while (i < sources_a.size() || j < sources_b.size()) {
++        unsigned source;
++        unsigned weight_a = 0, weight_b = 0;
++        if (j >= sources_b.size() ||
++            (i < sources_a.size() && sources_a[i].first < sources_b[j].first)) {
++          source = sources_a[i].first;
++          weight_a = sources_a[i++].second;
++        } else if (i >= sources_a.size() ||
++                   sources_b[j].first < sources_a[i].first) {
++          source = sources_b[j].first;
++          weight_b = sources_b[j++].second;
++        } else {
++          source = sources_a[i].first;
++          weight_a = sources_a[i++].second;
++          weight_b = sources_b[j++].second;
++        }
++        const size_t base = static_cast<size_t>(source) * channel_count;
++        const unsigned old_a = source_channel_counts[base + channel_a];
++        const unsigned old_b = source_channel_counts[base + channel_b];
++        const unsigned new_a = old_a - weight_a + weight_b;
++        const unsigned new_b = old_b - weight_b + weight_a;
++        const auto pairs = [](unsigned count) -> int64_t {
++          return count > 1
++                     ? static_cast<int64_t>(count) * (count - 1) / 2
++                     : 0;
++        };
++        delta += pairs(new_a) + pairs(new_b) - pairs(old_a) - pairs(old_b);
++        if (apply) {
++          source_channel_counts[base + channel_a] =
++              static_cast<unsigned short>(new_a);
++          source_channel_counts[base + channel_b] =
++              static_cast<unsigned short>(new_b);
++        }
++      }
++      return delta;
++    };
++
++    // Balanced pair swaps preserve exactly the same number of pages per
++    // channel. Deterministic sampling keeps construction time bounded.
++    std::mt19937 swap_rng(20260927);
++    uint64_t accepted_swaps = 0;
++    for (unsigned pass = 0; pass < 2; ++pass) {
++      for (unsigned page_a = 0; page_a < page_count; ++page_a) {
++        unsigned best_page = INF;
++        int64_t best_delta = 0;
++        for (unsigned attempt = 0; attempt < 128; ++attempt) {
++          const unsigned page_b = swap_rng() % page_count;
++          if (page_channel[page_a] == page_channel[page_b]) continue;
++          const int64_t delta = swap_delta(page_a, page_b, false);
++          if (delta < best_delta) {
++            best_delta = delta;
++            best_page = page_b;
++          }
++        }
++        if (best_page != INF) {
++          swap_delta(page_a, best_page, true);
++          std::swap(page_channel[page_a], page_channel[best_page]);
++          ++accepted_swaps;
++        }
++      }
++    }
++
++    std::fill(channel_cursor.begin(), channel_cursor.end(), 0);
++    new_layout.assign(page_count, {});
++    for (unsigned old_page = 0; old_page < page_count; ++old_page) {
++      const unsigned ch = page_channel[old_page];
++      const unsigned new_page = ch + channel_cursor[ch] * channel_count;
++      ++channel_cursor[ch];
++      old_to_new_page[old_page] = new_page;
++      new_layout[new_page] = layout[old_page];
++    }
++    std::cout << "channel-aware local swaps accepted=" << accepted_swaps
++              << std::endl;
++
++    std::vector<unsigned> id2page(_nd, INF);
++    for (unsigned page = 0; page < page_count; ++page) {
++      for (unsigned id : new_layout[page]) id2page[id] = page;
++    }
++
++    auto report_layout = [&](const std::vector<unsigned>& page_map,
++                             const char* label) {
++      uint64_t lists = 0, distinct_sum = 0, pairs = 0, collision_pairs = 0;
++      std::vector<unsigned> counts(channel_count, 0);
++      for (const auto& neighbors : graph) {
++        if (neighbors.empty()) continue;
++        std::fill(counts.begin(), counts.end(), 0);
++        for (unsigned nbr : neighbors) {
++          if (page_map[nbr] != INF) ++counts[page_map[nbr] % channel_count];
++        }
++        unsigned distinct = 0;
++        for (unsigned count : counts) {
++          distinct += count != 0;
++          collision_pairs += static_cast<uint64_t>(count) * (count - 1) / 2;
++        }
++        pairs += static_cast<uint64_t>(neighbors.size()) *
++                 (neighbors.size() - 1) / 2;
++        distinct_sum += distinct;
++        ++lists;
++      }
++      std::cout << label << " avg_distinct_neighbor_channels="
++                << static_cast<double>(distinct_sum) / lists
++                << " collision_pair_ratio="
++                << (pairs ? static_cast<double>(collision_pairs) / pairs : 0.0)
++                << std::endl;
++    };
++    report_layout(original_page, "original-layout");
++    report_layout(id2page, "channel-aware-page-layout");
++
++    layout.swap(new_layout);
++    std::ofstream partition_writer(
++        partition_name, std::ios::binary | std::ios::trunc);
++    const uint64_t u64_capacity = C;
++    const uint64_t u64_page_count = page_count;
++    const uint64_t u64_nd = _nd;
++    partition_writer.write((char*) &u64_capacity, sizeof(uint64_t));
++    partition_writer.write((char*) &u64_page_count, sizeof(uint64_t));
++    partition_writer.write((char*) &u64_nd, sizeof(uint64_t));
++    for (const auto& page_nodes : layout) {
++      const unsigned size = static_cast<unsigned>(page_nodes.size());
++      partition_writer.write((char*) &size, sizeof(unsigned));
++      partition_writer.write((char*) page_nodes.data(),
++                             size * sizeof(unsigned));
++    }
++    partition_writer.write((char*) id2page.data(),
++                           id2page.size() * sizeof(unsigned));
++    if (!partition_writer) {
++      throw std::runtime_error("failed to write channel-aware partition map");
++    }
++    partition_writer.close();
++    std::cout << "channel-aware whole-page placement: channels="
++              << channel_count << " pages=" << page_count
++              << " graph_width=" << graph_width << std::endl;
++  }
++
++  // Calculate total sectors needed: each partition gets ceil(size * max_node_len / SECTOR_LEN) sectors
++  _u64 total_data_sectors = 0;
++  for (unsigned i = 0; i < _partition_nums; i++) {
++    _u64 bytes_needed = (_u64)layout[i].size() * max_node_len;
++    total_data_sectors += (bytes_needed + SECTOR_LEN - 1) / SECTOR_LEN;
++  }
++  const _u64 disk_file_size = (1 + total_data_sectors) * SECTOR_LEN;
+   if (meta_pair.first) {
+     char* meta_buf = mem_index.get() + 2 * sizeof(int);
+     *(reinterpret_cast<_u64*>(meta_buf + 4 * sizeof(_u64))) = C;
+@@ -132,24 +422,32 @@ void relayout(const char* indexname, const char* partition_name) {
+                     << std::endl;
+       diskann::cout.flush();
+     }
+-    memset(sector_buf.get(), 0, SECTOR_LEN);
+-    for (unsigned j = 0; j < layout[i].size(); j++) {
++    unsigned p_size = layout[i].size();
++    unsigned sectors_needed = (p_size * max_node_len + SECTOR_LEN - 1) / SECTOR_LEN;
++    std::vector<char> part_buf((size_t)sectors_needed * SECTOR_LEN, 0);
++    for (unsigned j = 0; j < p_size; j++) {
+       unsigned id = layout[i][j];
+-      memset(node_buf.get(), 0, max_node_len);
+       uint64_t index_offset = READ_SECTOR_OFFSET(id);
+       uint64_t buf_offset = (uint64_t)j * max_node_len;
+-      memcpy((char*) sector_buf.get() + buf_offset,
++      memcpy(part_buf.data() + buf_offset,
+              (char*) mem_index.get() + index_offset, max_node_len);
+     }
+-    // memcpy((char*)sector_buf.get() + C*max_node_len, (char*)layout[i].data(), sizeof(unsigned));
+-    diskann_writer.write(sector_buf.get(), SECTOR_LEN);
++    diskann_writer.write(part_buf.data(), (size_t)sectors_needed * SECTOR_LEN);
+   }
+   diskann::cout << "Relayout index." << std::endl;
+ }
+ 
+ int main(int argc, char** argv){
++  if (argc < 3 || argc > 5) {
++    std::cerr << "usage: " << argv[0]
++              << " <disk.index> <partition.bin> [channels graph_width]"
++              << std::endl;
++    return 2;
++  }
+   char* indexName = argv[1];
+   char* partitonName = argv[2];
+-  relayout(indexName, partitonName);
++  const unsigned channels = argc >= 4 ? std::stoul(argv[3]) : 0;
++  const unsigned graph_width = argc >= 5 ? std::stoul(argv[4]) : 0;
++  relayout(indexName, partitonName, channels, graph_width);
+   return 0;
+-}
+\ No newline at end of file
++}
+diff --git a/tests/utils/sq.cpp b/tests/utils/sq.cpp
+index ff9b286..84ed21f 100644
+--- a/tests/utils/sq.cpp
++++ b/tests/utils/sq.cpp
+@@ -29,7 +29,7 @@
+ #include "pq_flash_index.h"
+ #include "aux_utils.h"
+ 
+-#define READ_SECTOR_LEN (size_t) 4096
++#define READ_SECTOR_LEN (size_t)    8192
+ #define READ_SECTOR_OFFSET(node_id)                            \
+   ((_u64) node_id / nnodes_per_sector + 1) * READ_SECTOR_LEN + \
+       ((_u64) node_id % nnodes_per_sector) * max_node_len
+@@ -124,7 +124,7 @@ void convert_data_sq(std::string index_file, std::string max_min_file,
+     }
+   }
+ 
+-  uint64_t new_max_node_len = max_node_len - dims * sizeof(float) + dims;
++  uint64_t new_max_node_len = max_node_len - dims * sizeof(float) + dims * sizeof(uint16_t);
+   uint64_t new_nnodes_per_sector = SECTOR_LEN / new_max_node_len;
+   uint64_t new_sector_nums =
+       (uint64_t) std::ceil((double) npts / new_nnodes_per_sector) + 1;
+@@ -144,7 +144,7 @@ void convert_data_sq(std::string index_file, std::string max_min_file,
+   float* frac = (float*) aligned_alloc(32, sizeof(float) * round_up_dims);
+   for (uint32_t i = 0; i < dims; ++i) {
+     frac[i] =
+-        (final_maxs[i] - final_mins[i]) / std::numeric_limits<uint8_t>::max();
++        (final_maxs[i] - final_mins[i]) / std::numeric_limits<int16_t>::max();
+   }
+   const int    imm8 = 0xd8;
+   const size_t node_vec_size = sizeof(float) * dims;
+@@ -155,28 +155,29 @@ void convert_data_sq(std::string index_file, std::string max_min_file,
+     float* node_data = (float*) mem_index_node;
+     char*  new_mem_index_node =
+         (new_mem_index.get() + NEW_READ_SECTOR_OFFSET(i));
+-    uint8_t* new_node_data = (uint8_t*) (new_mem_index_node);
++    uint16_t* new_node_data = (uint16_t*) (new_mem_index_node);
+     for (uint32_t j = 0; j < round_down_dims; j += 8) {
+       __m256 frac_vec = _mm256_load_ps(frac + j);
+       __m256 min_vec = _mm256_load_ps(final_mins + j);
+       __m256 data_vec = _mm256_loadu_ps(node_data + j);
+       data_vec = _mm256_sub_ps(data_vec, min_vec);
+       data_vec = _mm256_div_ps(data_vec, frac_vec);
+-      // will round to nearest int
+       __m256i data_vec_i = _mm256_cvtps_epi32(data_vec);
++      // int32 -> int16 (signed pack, then reinterpret as uint16)
+       data_vec_i = _mm256_packs_epi32(data_vec_i, data_vec_i);
+-      // see intel simd instruction, using for shuffle
+       data_vec_i = _mm256_permute4x64_epi64(data_vec_i, imm8);
+-      data_vec_i = _mm256_packus_epi16(data_vec_i, data_vec_i);
+-      _mm_storel_epi64((__m128i*) (new_node_data + j),
++      // clamp negative to 0, then store as uint16
++      __m256i zero = _mm256_setzero_si256();
++      data_vec_i = _mm256_max_epi16(data_vec_i, zero);
++      _mm_storeu_si128((__m128i*) (new_node_data + j),
+                        _mm256_castsi256_si128(data_vec_i));
+     }
+     for (uint32_t j = round_down_dims; j < dims; ++j) {
+       float tmp = node_data[j];
+       tmp = (tmp - final_mins[j]) / frac[j];
+-      new_node_data[j] = (uint8_t) tmp;
++      new_node_data[j] = (uint16_t) tmp;
+     }
+-    memcpy(new_mem_index_node + dims, mem_index_node + node_vec_size, adj_size);
++    memcpy(new_mem_index_node + dims * sizeof(uint16_t), mem_index_node + node_vec_size, adj_size);
+   }
+   index_reader.close();
+   auto index_writer =

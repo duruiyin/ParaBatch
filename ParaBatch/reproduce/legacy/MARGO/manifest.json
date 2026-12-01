@@ -1,0 +1,22 @@
+{
+  "inputs": {
+    "sift100k_base.fbin": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+    "sift100k_query.fbin": "9b0082b67d0ac55b4c7d42216560344567ad87ce3e75a9d5214a0762f1c15d65",
+    "sift100k_gt100.bin": "ba2aeb5124ac48f3220f62879ddc2ce642a7149b31e6f685d1be410b07d37597"
+  },
+  "index": {
+    "_disk.index": "cb69270f250a6bad7c370862610ea254cdbea4e77ae94962cc41ff6baa248dc8",
+    "_mem.index": "289e51569fe48284b45b5446698ca6ac147aacde98e964d3033395e08c2330e0",
+    "_mem.index.data": "927905dd62664eab21f20aa38f22de2e530426476850d463570aa8b7acc6b50c",
+    "_mem.index.weights": "7b9e434597859c9f83b7711a1f7c19cd95921e1c0f57eca933dfa25a12a9e2ec",
+    "_partition.bin": "d6853d4ca65fbc57bf6fcdeb6abd0d3f1c8c5f6a73372ffc54be1df4794189e2",
+    "_pq_compressed.bin": "9dad07c381262f4bfaab0b06779392bc078f627e7d4e84a1ae74d729ef2e366a",
+    "_pq_pivots.bin": "0f0de82d0ff25ad5ed8377e347b4f08c36c3cbb1cc0e8f59022de6048a6c4a1f",
+    "_sample_data.bin": "d959b5cfd640da489a246f4d515f9f3fab0807b8b85db0403f72cace39e5afc8",
+    "_sample_ids.bin": "5549bf28ee141e6ec2520c80a007a82083652f770b1270458fbcd0ab2605b925"
+  },
+  "upstream": {
+    "commit": "7e24023b950c1a31d993476a40f444dd69617ba7",
+    "archive_sha256": "b46783d1fa49850f9746714465be78d44eb561d700c1c9e0a85fb49c9ab5b832"
+  }
+}
