@@ -28,4 +28,4 @@ The test checks batch selection, logical and physical I/O counts, NAND reads, an
 
 ## Source and licensing
 
-See [upstream-notices/](upstream-notices/) for upstream license and copyright notices and [RELEASE-RIGHTS.md](RELEASE-RIGHTS.md) for the publication status of the patches and scripts in this candidate package.
+See [upstream-notices/](upstream-notices/) for upstream license and copyright notices.
